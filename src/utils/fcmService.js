@@ -41,10 +41,15 @@ export const sendPushNotification = async ({
     sanitizedData[key] = typeof val === 'string' ? val : JSON.stringify(val);
   }
 
+  const safeImageUrl =
+    typeof imageUrl === 'string' && /^https?:\/\//i.test(imageUrl.trim())
+      ? imageUrl.trim()
+      : undefined;
+
   const notification = {
     title,
     body,
-    ...(imageUrl ? { imageUrl } : {}),
+    ...(safeImageUrl ? { imageUrl: safeImageUrl } : {}),
   };
 
   try {
@@ -64,7 +69,7 @@ export const sendPushNotification = async ({
             defaultSound: true,
             defaultVibrateTimings: true,
             clickAction: 'FLUTTER_NOTIFICATION_CLICK',
-            ...(imageUrl ? { imageUrl } : {}),
+            ...(safeImageUrl ? { imageUrl: safeImageUrl } : {}),
           },
         },
       });
@@ -86,10 +91,17 @@ export const sendPushNotification = async ({
             defaultSound: true,
             defaultVibrateTimings: true,
             clickAction: 'FLUTTER_NOTIFICATION_CLICK',
-            ...(imageUrl ? { imageUrl } : {}),
+            ...(safeImageUrl ? { imageUrl: safeImageUrl } : {}),
           },
         },
       });
+      if (response.failureCount > 0) {
+        response.responses.forEach((r, idx) => {
+          if (!r.success) {
+            console.warn(`⚠️ [FCM] Token[${idx}] failed:`, r.error?.code || r.error?.message);
+          }
+        });
+      }
       console.log(
         `✅ [FCM] Multicast sent. Success: ${response.successCount}, Failed: ${response.failureCount}`
       );

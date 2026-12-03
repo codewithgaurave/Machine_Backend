@@ -30,32 +30,25 @@ router.post('/rent', createRentListing)
 router.post('/sell', createSellListing)
 router.post('/transport', createTransportListing)
 router.post('/material', createMaterialListing)
-router.post('/:id/view', recordListingView)
 
-// Allow updating and retrieving single listing by ID
+// Admin Protected Static Routes (MUST come before /:id wildcard routes)
+router.get('/promoted', protect, getPromotedListings)
+router.post('/promoted', protect, addPromotion)
+router.patch('/promoted/:id/status', protect, togglePromotionStatus)
+router.delete('/promoted/:id', protect, removePromotion)
+router.post('/bulk-status', protect, bulkUpdateStatus)
+router.post('/bulk-delete', protect, bulkDeleteListings)
+
+// Public view counter & single listing lookup/update by ID
+router.post('/:id/view', recordListingView)
 router.route('/:id').get(getListingById).put(updateListing)
 
 // Protect subsequent admin routes with JWT
 router.use(protect)
 
-// Admin Listing Creation
+// Admin Listing Creation & Deletion
 router.post('/', createListing)
-
-// Promotion / Featured endpoints
-router.get('/promoted', getPromotedListings)
-router.post('/promoted', addPromotion)
-router.patch('/promoted/:id/status', togglePromotionStatus)
-router.delete('/promoted/:id', removePromotion)
-
-// Bulk operations
-router.post('/bulk-status', bulkUpdateStatus)
-router.post('/bulk-delete', bulkDeleteListings)
-
-// Single status toggle
 router.patch('/:id/status', toggleListingStatus)
-
-// General CRUD
-router.route('/').get(getListings).post(createListing)
 router.route('/:id').delete(deleteListing)
 
 export default router

@@ -2,8 +2,96 @@ import { Enquiry } from '../models/Enquiry.js'
 import { Owner } from '../models/Owner.js'
 import { Customer } from '../models/Customer.js'
 import { Listing } from '../models/Listing.js'
+import { DeviceToken } from '../models/DeviceToken.js'
+import { Notification } from '../models/Notification.js'
 import { sendPushNotification } from '../utils/fcmService.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
+
+const normalizePhone = (phone = '') =>
+  phone.toString().replace(/^\+?91/, '').replace(/\s+/g, '').trim()
+
+/**
+ * Dispatch both an in-app Notification record and FCM Push Notification to Seller device(s)
+ */
+const dispatchSellerEnquiryNotification = async ({
+  sellerPhone = '',
+  sellerId = null,
+  title,
+  body,
+  imageUrl = '',
+  data = {},
+}) => {
+  try {
+    // 1. Save in-app notification record so Seller sees it in Notifications bell screen
+    await Notification.create({
+      title,
+      message: body,
+      type: 'Push',
+      targetAudience: 'Owners',
+      status: 'Delivered',
+      recipientCount: 1,
+      isRead: false,
+    }).catch((err) => console.warn('⚠️ [Notification] DB save failed:', err.message))
+
+    const cleanPhone = normalizePhone(sellerPhone)
+    const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone
+
+    const tokenSet = new Set()
+
+    // 2. Collect FCM tokens from Owner document
+    if (sellerId || last10) {
+      const ownerOr = []
+      if (sellerId) ownerOr.push({ _id: sellerId })
+      if (cleanPhone) ownerOr.push({ phone: cleanPhone })
+      if (last10) ownerOr.push({ phone: new RegExp(last10 + '$', 'i') })
+
+      const owner = await Owner.findOne({ $or: ownerOr }, 'fcmTokens name phone').lean()
+      if (owner && Array.isArray(owner.fcmTokens)) {
+        owner.fcmTokens.forEach((t) => {
+          if (typeof t === 'string' && t.trim().length > 10) tokenSet.add(t.trim())
+        })
+      }
+    }
+
+    // 3. Also check DeviceToken collection by seller phone as fallback
+    if (last10) {
+      const deviceDocs = await DeviceToken.find(
+        {
+          $or: [
+            ...(cleanPhone ? [{ phone: cleanPhone }] : []),
+            { phone: new RegExp(last10 + '$', 'i') },
+          ],
+        },
+        'token'
+      ).lean()
+      deviceDocs.forEach((d) => {
+        if (typeof d.token === 'string' && d.token.trim().length > 10) {
+          tokenSet.add(d.token.trim())
+        }
+      })
+    }
+
+    const tokens = Array.from(tokenSet)
+    if (tokens.length > 0) {
+      await sendPushNotification({
+        tokens,
+        title,
+        body,
+        imageUrl,
+        data: {
+          ...data,
+          title,
+          body,
+          message: body,
+        },
+      })
+    } else {
+      console.log(`ℹ️ [FCM] No registered FCM tokens for seller phone "${cleanPhone}"`)
+    }
+  } catch (err) {
+    console.warn('⚠️ [FCM] Seller enquiry notification dispatch failed:', err.message)
+  }
+}
 
 // 1. Get All Enquiries (with search, filter, pagination, and real-time live counts)
 export const getEnquiries = async (req, res) => {
@@ -225,8 +313,26 @@ export const createEnquiry = async (req, res) => {
       Listing.findByIdAndUpdate(finalListingId, { $inc: { enquiriesCount: 1 } }).catch(() => {})
     }
 
-    // Note: No direct push notification is sent to seller on creation.
-    // Enquiry goes to Admin panel first, and push notification is sent only when Admin assigns it to a seller.
+    // Send instant FCM Push + in-app notification to matched Seller when Customer sends enquiry
+    if (finalSellerPhone) {
+      const eType = enquiry.enquiryType || 'Buy'
+      const title = `📩 New ${eType} Enquiry: ${enquiry.machine}`
+      const body = `${enquiry.name} ne "${enquiry.machine}" (${enquiry.location || 'India'}) ke liye enquiry bheji hai.`
+      await dispatchSellerEnquiryNotification({
+        sellerPhone: finalSellerPhone,
+        title,
+        body,
+        imageUrl: enquiry.imageUrl || '',
+        data: {
+          type: 'ENQUIRY_RECEIVED',
+          targetScreen: 'owner_enquiries',
+          enquiryId: enquiry._id.toString(),
+          listingId: finalListingId ? finalListingId.toString() : '',
+          machine: enquiry.machine,
+          enquiryType: eType,
+        },
+      })
+    }
 
     return successResponse(res, 'Enquiry created successfully', enquiry, 201)
   } catch (error) {
@@ -384,34 +490,22 @@ export const assignToSeller = async (req, res) => {
 
     await enquiry.save()
 
-    // 🚀 Send targeted FCM push notification to assigned Seller
-    try {
-      const last10 = cleanSellerPhone.length >= 10 ? cleanSellerPhone.slice(-10) : cleanSellerPhone
-      const owner = await Owner.findOne({
-        $or: [
-          ...(sellerId ? [{ _id: sellerId }] : []),
-          { phone: cleanSellerPhone },
-          { phone: new RegExp(last10 + '$', 'i') },
-        ],
-      }, 'fcmTokens name')
-
-      if (owner && owner.fcmTokens?.length > 0) {
-        await sendPushNotification({
-          tokens: owner.fcmTokens,
-          title: `🎉 New Lead Assigned: ${enquiry.machine}`,
-          body: `Admin ne aapko ${enquiry.machine} ke liye ek verified customer (${enquiry.name}) assign kiya hai!`,
-          data: {
-            type: 'ENQUIRY_ASSIGNED',
-            enquiryId: enquiry._id.toString(),
-            machine: enquiry.machine,
-            customerName: enquiry.name,
-            customerPhone: enquiry.phone,
-          },
-        })
-      }
-    } catch (fcmErr) {
-      console.warn('⚠️ [FCM] Notification to assigned seller failed:', fcmErr.message)
-    }
+    // 🚀 Send targeted FCM push + in-app notification to assigned Seller
+    await dispatchSellerEnquiryNotification({
+      sellerId,
+      sellerPhone: cleanSellerPhone,
+      title: `🎉 New Lead Assigned: ${enquiry.machine}`,
+      body: `Admin ne aapko ${enquiry.machine} ke liye ek verified customer (${enquiry.name}) assign kiya hai!`,
+      imageUrl: enquiry.imageUrl || '',
+      data: {
+        type: 'ENQUIRY_ASSIGNED',
+        targetScreen: 'owner_enquiries',
+        enquiryId: enquiry._id.toString(),
+        machine: enquiry.machine,
+        customerName: enquiry.name,
+        customerPhone: enquiry.phone,
+      },
+    })
 
     return successResponse(res, `Enquiry assigned to seller ${finalSellerName}`, enquiry)
   } catch (error) {
@@ -457,31 +551,18 @@ export const bulkAssignToSeller = async (req, res) => {
       }
     )
 
-    // 🚀 Send Push Notification to Seller
-    try {
-      const last10 = cleanSellerPhone.length >= 10 ? cleanSellerPhone.slice(-10) : cleanSellerPhone
-      const owner = await Owner.findOne({
-        $or: [
-          ...(sellerId ? [{ _id: sellerId }] : []),
-          { phone: cleanSellerPhone },
-          { phone: new RegExp(last10 + '$', 'i') },
-        ],
-      }, 'fcmTokens name')
-
-      if (owner && owner.fcmTokens?.length > 0) {
-        await sendPushNotification({
-          tokens: owner.fcmTokens,
-          title: `🎉 ${ids.length} Leads Assigned!`,
-          body: `Admin ne aapko ${ids.length} naye verified customer leads assign kiye hain. Check App!`,
-          data: {
-            type: 'BULK_ENQUIRIES_ASSIGNED',
-            count: String(ids.length),
-          },
-        })
-      }
-    } catch (fcmErr) {
-      console.warn('⚠️ [FCM] Bulk notification failed:', fcmErr.message)
-    }
+    // 🚀 Send Push + in-app Notification to Seller
+    await dispatchSellerEnquiryNotification({
+      sellerId,
+      sellerPhone: cleanSellerPhone,
+      title: `🎉 ${ids.length} Leads Assigned!`,
+      body: `Admin ne aapko ${ids.length} naye verified customer leads assign kiye hain. Check App!`,
+      data: {
+        type: 'BULK_ENQUIRIES_ASSIGNED',
+        targetScreen: 'owner_enquiries',
+        count: String(ids.length),
+      },
+    })
 
     return successResponse(res, `${result.modifiedCount} enquiries assigned to ${finalSellerName}`, {
       modifiedCount: result.modifiedCount,

@@ -5,6 +5,7 @@ import jwt from 'jsonwebtoken'
 import { Admin } from '../models/Admin.js'
 import { Owner } from '../models/Owner.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
+import { fileToBase64DataUrl } from './uploadController.js'
 
 // Helper to remove existing local avatar file
 const deleteLocalAvatarFile = (avatarPath) => {
@@ -247,10 +248,10 @@ export const logoutOtherSessions = async (req, res) => {
   }
 }
 
-// 6. Upload Profile Avatar (Dynamic local disk upload, NOT Cloudinary)
+// 6. Upload Profile Avatar (Stored as Base64 Data URL in MongoDB)
 export const uploadAvatar = async (req, res) => {
   try {
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       return errorResponse(res, 'No image file uploaded', 400)
     }
 
@@ -264,13 +265,12 @@ export const uploadAvatar = async (req, res) => {
       deleteLocalAvatarFile(admin.avatar)
     }
 
-    // Relative path saved dynamically to MongoDB
-    const relativePath = `/uploads/profiles/${req.file.filename}`
-    admin.avatar = relativePath
+    const { dataUrl } = fileToBase64DataUrl(req.file)
+    admin.avatar = dataUrl
     await admin.save()
 
-    return successResponse(res, 'Profile avatar uploaded and saved locally in backend uploads', {
-      avatar: relativePath,
+    return successResponse(res, 'Profile avatar saved as Base64 successfully', {
+      avatar: dataUrl,
       admin: {
         id: admin._id,
         name: admin.name,
@@ -633,12 +633,12 @@ export const updateOwnerProfile = async (req, res) => {
   }
 }
 
-// 12. Upload Owner Avatar Image
+// 12. Upload Owner Avatar Image (Stored as Base64 Data URL in MongoDB)
 export const uploadOwnerAvatar = async (req, res) => {
   try {
     const ownerId = req.user.id
 
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       return errorResponse(res, 'Please upload an image file', 400)
     }
 
@@ -650,7 +650,7 @@ export const uploadOwnerAvatar = async (req, res) => {
     // Delete old local avatar if exists
     deleteLocalAvatarFile(owner.avatarImg)
 
-    const avatarUrl = `/uploads/profiles/${req.file.filename}`
+    const { dataUrl: avatarUrl } = fileToBase64DataUrl(req.file)
     owner.avatarImg = avatarUrl
     await owner.save()
 

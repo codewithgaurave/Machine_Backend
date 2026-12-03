@@ -12,20 +12,8 @@ export const getUploadDir = (folder = 'general') => {
   return dir
 }
 
-// 1. Generic Dynamic Multer Disk Storage
-const dynamicStorage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const folder = req.params.folder || req.query.folder || 'general'
-    const targetDir = getUploadDir(folder)
-    cb(null, targetDir)
-  },
-  filename: (req, file, cb) => {
-    const folder = req.params.folder || req.query.folder || 'file'
-    const ext = path.extname(file.originalname).toLowerCase()
-    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`
-    cb(null, `${folder}-${uniqueSuffix}${ext}`)
-  },
-})
+// 1. Memory Storage so uploaded images/docs convert directly to Base64 Data URLs
+const memoryStorage = multer.memoryStorage()
 
 // File Type Filter for Images & Documents (PDF, DOC, etc.)
 const imageFileFilter = (req, file, cb) => {
@@ -45,9 +33,9 @@ const imageFileFilter = (req, file, cb) => {
   }
 }
 
-// 2. Generic Single Image Upload Middleware (10 MB max)
+// 2. Generic Single Image / Document Upload Middleware (10 MB max)
 export const uploadSingleImage = multer({
-  storage: dynamicStorage,
+  storage: memoryStorage,
   fileFilter: imageFileFilter,
   limits: {
     fileSize: 10 * 1024 * 1024,
@@ -55,20 +43,8 @@ export const uploadSingleImage = multer({
 })
 
 // 3. Profile Specific Upload Middleware (Backwards compatibility with authRoutes)
-const profileUploadDir = getUploadDir('profiles')
-const profileStorage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, profileUploadDir)
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase()
-    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`
-    cb(null, `avatar-${uniqueSuffix}${ext}`)
-  },
-})
-
 export const uploadProfilePhoto = multer({
-  storage: profileStorage,
+  storage: memoryStorage,
   fileFilter: imageFileFilter,
   limits: {
     fileSize: 5 * 1024 * 1024,

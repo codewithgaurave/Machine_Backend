@@ -43,6 +43,8 @@ const listingSchema = new mongoose.Schema(
     operatorIncluded: { type: Boolean, default: false },
 
     // Equipment Specs
+    brand: { type: String, default: '', trim: true },
+    model: { type: String, default: '', trim: true },
     modelYear: { type: String, default: '2023' },
     hoursUsed: { type: String, default: '0 hrs' },
     description: { type: String, default: '' },

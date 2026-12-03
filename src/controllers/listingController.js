@@ -50,6 +50,10 @@ export const getListings = async (req, res) => {
       search,
       category,
       type,
+      brand,
+      model,
+      year,
+      city,
       approvalStatus,
       status,
       availability,
@@ -61,6 +65,7 @@ export const getListings = async (req, res) => {
       lng,
       radius = 50, // default 50 km
       nearby,
+      exactCategory,
       page = 1,
       limit = 50,
       sort = '-createdAt',
@@ -104,37 +109,107 @@ export const getListings = async (req, res) => {
 
     if (category && category !== 'All') {
       const cleanCat = category.trim()
-      const lowerCat = cleanCat.toLowerCase()
+      const escapedCat = cleanCat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-      // Expand common category synonyms
-      const synonymList = []
-      if (lowerCat.includes('earthmoving') || lowerCat.includes('excavator') || lowerCat.includes('jcb')) {
-        synonymList.push('earthmoving', 'excavator', 'jcb', 'backhoe', 'bulldozer', 'loader', 'skid')
-      } else if (lowerCat.includes('lifting') || lowerCat.includes('crane')) {
-        synonymList.push('crane', 'lifting', 'farana', 'hydra', 'hoist')
-      } else if (lowerCat.includes('road') || lowerCat.includes('roller')) {
-        synonymList.push('road', 'roller', 'paver', 'grader', 'compactor')
-      } else if (lowerCat.includes('concrete') || lowerCat.includes('mixer')) {
-        synonymList.push('concrete', 'mixer', 'pump', 'transit', 'batching')
-      } else if (lowerCat.includes('tipper') || lowerCat.includes('dumper') || lowerCat.includes('vehicle') || lowerCat.includes('trailer')) {
-        synonymList.push('tipper', 'dumper', 'trailer', 'transit', 'vehicle', 'truck')
-      } else if (lowerCat.includes('material') || lowerCat.includes('steel') || lowerCat.includes('brick') || lowerCat.includes('cement')) {
-        synonymList.push('material', 'steel', 'brick', 'cement', 'sand', 'aggregate')
+      if (exactCategory === 'true' || exactCategory === true) {
+        const exactCatRegex = new RegExp(`^${escapedCat}$`, 'i')
+        andConditions.push({
+          $or: [
+            { category: exactCatRegex },
+            { category: cleanCat },
+            { 'specifications.machineType': exactCatRegex },
+            { 'specifications.vehicleType': exactCatRegex },
+            { 'specifications.materialCategory': exactCatRegex },
+          ],
+        })
       } else {
-        const words = cleanCat
-          .split(/[\s,&\(\)\/]+/)
-          .filter((w) => w.length > 2 && !['rent', 'sale', 'equipment', 'buy'].includes(w.toLowerCase()))
-        synonymList.push(...words)
+        const lowerCat = cleanCat.toLowerCase()
+
+        // Expand common umbrella category synonyms for broad public discovery
+        const synonymList = []
+        if (lowerCat.includes('earthmoving') || lowerCat.includes('excavator') || lowerCat.includes('jcb')) {
+          synonymList.push('earthmoving', 'excavator', 'jcb', 'backhoe', 'bulldozer', 'loader', 'skid')
+        } else if (lowerCat.includes('lifting') || lowerCat.includes('crane')) {
+          synonymList.push('crane', 'lifting', 'farana', 'hydra', 'hoist')
+        } else if (lowerCat.includes('road') || lowerCat.includes('roller')) {
+          synonymList.push('road', 'roller', 'paver', 'grader', 'compactor')
+        } else if (lowerCat.includes('concrete') || lowerCat.includes('mixer')) {
+          synonymList.push('concrete', 'mixer', 'pump', 'transit', 'batching')
+        } else if (lowerCat.includes('tipper') || lowerCat.includes('dumper') || lowerCat.includes('vehicle') || lowerCat.includes('trailer')) {
+          synonymList.push('tipper', 'dumper', 'trailer', 'transit', 'vehicle', 'truck')
+        } else if (lowerCat.includes('material') || lowerCat.includes('steel') || lowerCat.includes('brick') || lowerCat.includes('cement')) {
+          synonymList.push('material', 'steel', 'brick', 'cement', 'sand', 'aggregate')
+        }
+
+        if (synonymList.length > 0) {
+          const catRegex = new RegExp(synonymList.join('|'), 'i')
+          andConditions.push({
+            $or: [
+              { category: catRegex },
+              { title: catRegex },
+              { 'specifications.machineType': catRegex },
+            ],
+          })
+        } else {
+          // For custom / specific admin categories, match full phrase (never split stop words or match subtitle)
+          const phraseRegex = new RegExp(escapedCat, 'i')
+          andConditions.push({
+            $or: [
+              { category: phraseRegex },
+              { 'specifications.machineType': phraseRegex },
+              { 'specifications.vehicleType': phraseRegex },
+              { 'specifications.materialCategory': phraseRegex },
+              { title: phraseRegex },
+            ],
+          })
+        }
       }
+    }
 
-      const regexPattern = synonymList.length > 0 ? synonymList.join('|') : cleanCat
-      const catRegex = new RegExp(regexPattern, 'i')
-
+    if (brand && !['All', 'All Brands'].includes(brand.trim())) {
+      const escapedBrand = brand.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const brandRegex = new RegExp(escapedBrand, 'i')
       andConditions.push({
         $or: [
-          { category: catRegex },
-          { subtitle: catRegex },
-          { title: catRegex },
+          { brand: brandRegex },
+          { 'specifications.brand': brandRegex },
+          { title: brandRegex },
+        ],
+      })
+    }
+
+    if (model && !['All', 'All Models'].includes(model.trim())) {
+      const escapedModel = model.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const modelRegex = new RegExp(escapedModel, 'i')
+      andConditions.push({
+        $or: [
+          { model: modelRegex },
+          { 'specifications.model': modelRegex },
+          { title: modelRegex },
+        ],
+      })
+    }
+
+    if (year && !['All', 'Any', 'Any Year'].includes(year.trim())) {
+      const escapedYear = year.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const yearRegex = new RegExp(escapedYear, 'i')
+      andConditions.push({
+        $or: [
+          { modelYear: yearRegex },
+          { 'specifications.year': yearRegex },
+        ],
+      })
+    }
+
+    if (city && !['All', 'All Locations', 'All India'].includes(city.trim())) {
+      const primaryCity = city.split(',')[0].trim()
+      const escapedCity = primaryCity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const cityRegex = new RegExp(escapedCity, 'i')
+      andConditions.push({
+        $or: [
+          { 'location.city': cityRegex },
+          { 'location.state': cityRegex },
+          { 'location.address': cityRegex },
         ],
       })
     }
@@ -686,6 +761,8 @@ export const createRentListing = async (req, res) => {
       securityDeposit,
       minDuration,
       operatorIncluded: Boolean(operatorIncluded),
+      brand: (brand || '').toString().trim(),
+      model: (model || '').toString().trim(),
       modelYear: year,
       hoursUsed: workingHours,
       description,
@@ -743,6 +820,8 @@ export const createSellListing = async (req, res) => {
       type: 'Sale',
       rateOrPrice: price ? (price.toString().startsWith('₹') ? price : `₹${price}`) : '₹18,50,000',
       rateUnit: '',
+      brand: (brand || specifications?.brand || '').toString().trim(),
+      model: (model || specifications?.model || '').toString().trim(),
       modelYear: year,
       hoursUsed: workingHours,
       description,

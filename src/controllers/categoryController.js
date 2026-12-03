@@ -2,6 +2,21 @@ import { Category } from '../models/Category.js'
 import { Listing } from '../models/Listing.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
+// Shared exact category matcher (handles direct category, Transport vehicleType, and Material materialCategory)
+const buildExactCategoryQuery = (categoryName) => {
+  const cleanName = (categoryName || '').trim()
+  const escapedName = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const catNameRegex = new RegExp(`^${escapedName}$`, 'i')
+  return {
+    $or: [
+      { category: catNameRegex },
+      { category: cleanName },
+      { 'specifications.vehicleType': catNameRegex },
+      { 'specifications.materialCategory': catNameRegex },
+    ],
+  }
+}
+
 // 1. Get All Categories (with Search, Filter, Sort, Pagination, Live Stats)
 export const getCategories = async (req, res) => {
   try {
@@ -62,19 +77,20 @@ export const getCategories = async (req, res) => {
     const totalSubcategories = allCats.reduce((acc, curr) => acc + (curr.subcategories || 0), 0)
     const totalPages = Math.ceil(totalFiltered / limitNum) || 1
 
-    // Attach dynamic live count of active listings per category
+    // Attach dynamic live count of listings per category (exact match with /listings?category=...&exactCategory=true)
     const categoriesWithLiveCounts = await Promise.all(
       categories.map(async (cat) => {
-        const catNameRegex = new RegExp(`^${cat.name?.trim()}$`, 'i')
-        const liveListingCount = await Listing.countDocuments({
-          $or: [{ category: catNameRegex }, { category: cat.name }]
-        })
+        const liveListingCount = await Listing.countDocuments(buildExactCategoryQuery(cat.name))
         return {
           ...cat,
-          machinesCount: liveListingCount > 0 ? liveListingCount : (cat.machinesCount || 0),
+          machinesCount: liveListingCount,
         }
       })
     )
+
+    if (sortBy === 'Most Machines') {
+      categoriesWithLiveCounts.sort((a, b) => b.machinesCount - a.machinesCount)
+    }
 
     return successResponse(res, 'Categories retrieved successfully', {
       categories: categoriesWithLiveCounts,
@@ -104,14 +120,11 @@ export const getCategoryById = async (req, res) => {
       return errorResponse(res, 'Category not found', 404)
     }
 
-    const catNameRegex = new RegExp(`^${category.name?.trim()}$`, 'i')
-    const liveListingCount = await Listing.countDocuments({
-      $or: [{ category: catNameRegex }, { category: category.name }]
-    })
+    const liveListingCount = await Listing.countDocuments(buildExactCategoryQuery(category.name))
 
     const categoryWithLiveCount = {
       ...category,
-      machinesCount: liveListingCount > 0 ? liveListingCount : (category.machinesCount || 0),
+      machinesCount: liveListingCount,
     }
 
     return successResponse(res, 'Category details retrieved', categoryWithLiveCount)
