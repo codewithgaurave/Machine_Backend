@@ -77,6 +77,7 @@ export const getListings = async (req, res) => {
       page = 1,
       limit = 50,
       sort = '-createdAt',
+      stats = 'true',
     } = req.query
 
     const filter = {}
@@ -263,17 +264,22 @@ export const getListings = async (req, res) => {
     const limitNum = parseInt(limit, 10) || 50
     const skip = (pageNum - 1) * limitNum
 
+    const skipStats = stats === 'false'
     const [listings, totalFiltered, totalListings, activeListings, rentListings, saleListings, pendingApprovals, reportedCount, featuredCount] =
       await Promise.all([
         Listing.find(filter).sort(sort).skip(skip).limit(limitNum).lean(),
         Listing.countDocuments(filter),
-        Listing.countDocuments(),
-        Listing.countDocuments({ status: 'Active' }),
-        Listing.countDocuments({ type: 'Rent' }),
-        Listing.countDocuments({ type: 'Sale' }),
-        Listing.countDocuments({ approvalStatus: 'Pending' }),
-        Listing.countDocuments({ isReported: true }),
-        Listing.countDocuments({ isFeatured: true }),
+        ...(skipStats
+          ? [0, 0, 0, 0, 0, 0, 0]
+          : [
+              Listing.countDocuments(),
+              Listing.countDocuments({ status: 'Active' }),
+              Listing.countDocuments({ type: 'Rent' }),
+              Listing.countDocuments({ type: 'Sale' }),
+              Listing.countDocuments({ approvalStatus: 'Pending' }),
+              Listing.countDocuments({ isReported: true }),
+              Listing.countDocuments({ isFeatured: true }),
+            ]),
       ])
 
     return successResponse(res, 'Listings retrieved successfully', {

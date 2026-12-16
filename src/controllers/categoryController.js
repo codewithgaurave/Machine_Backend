@@ -30,6 +30,7 @@ export const getCategories = async (req, res) => {
       sortBy = 'Latest',
       page = 1,
       limit = 10,
+      stats = 'true',
     } = req.query
 
     const query = {}
@@ -72,12 +73,15 @@ export const getCategories = async (req, res) => {
     ])
 
     // Live Stats
-    const [totalAll, activeCount, inactiveCount, allCats] = await Promise.all([
-      Category.countDocuments(),
-      Category.countDocuments({ status: 'Active' }),
-      Category.countDocuments({ status: 'Inactive' }),
-      Category.find({}, 'subcategories').lean(),
-    ])
+    const skipStats = stats === 'false'
+    const [totalAll, activeCount, inactiveCount, allCats] = skipStats
+      ? [totalFiltered, 0, 0, []]
+      : await Promise.all([
+          Category.countDocuments(),
+          Category.countDocuments({ status: 'Active' }),
+          Category.countDocuments({ status: 'Inactive' }),
+          Category.find({}, 'subcategories').lean(),
+        ])
 
     const totalSubcategories = allCats.reduce((acc, curr) => acc + (curr.subcategories || 0), 0)
     const totalPages = Math.ceil(totalFiltered / limitNum) || 1
