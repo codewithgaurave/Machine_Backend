@@ -1,10 +1,37 @@
 import express from 'express'
 import cors from 'cors'
 import path from 'path'
+import zlib from 'node:zlib'
 import routes from './routes/index.js'
 import { notFoundHandler, errorHandler } from './middlewares/errorMiddleware.js'
 
 const app = express()
+
+// Lightweight built-in gzip compression for API JSON payloads >= 1KB
+app.use((req, res, next) => {
+  const accept = String(req.headers['accept-encoding'] || '')
+  if (!accept.includes('gzip')) return next()
+  const origJson = res.json.bind(res)
+  res.json = (body) => {
+    try {
+      const payload = JSON.stringify(body)
+      if (!payload || payload.length < 1024 || res.headersSent) {
+        return origJson(body)
+      }
+      zlib.gzip(payload, (err, compressed) => {
+        if (err || res.headersSent) return origJson(body)
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.setHeader('Content-Encoding', 'gzip')
+        res.setHeader('Vary', 'Accept-Encoding')
+        return res.status(res.statusCode || 200).send(compressed)
+      })
+      return res
+    } catch {
+      return origJson(body)
+    }
+  }
+  next()
+})
 
 // Global Middlewares
 const allowedOrigins = [

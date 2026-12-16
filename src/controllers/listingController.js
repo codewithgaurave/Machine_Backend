@@ -78,6 +78,8 @@ export const getListings = async (req, res) => {
       limit = 50,
       sort = '-createdAt',
       stats = 'true',
+      summary = 'false',
+      fields = '',
     } = req.query
 
     const filter = {}
@@ -265,9 +267,17 @@ export const getListings = async (req, res) => {
     const skip = (pageNum - 1) * limitNum
 
     const skipStats = stats === 'false'
+    let listQuery = Listing.find(filter).sort(sort).skip(skip).limit(limitNum)
+    if (fields === 'meta') {
+      listQuery = listQuery.select(
+        'title brand model modelYear year location rateOrPrice price specifications.brand specifications.model ownerPhone contactPhone'
+      )
+    } else if (summary === 'true') {
+      listQuery = listQuery.select({ documents: 0 })
+    }
     const [listings, totalFiltered, totalListings, activeListings, rentListings, saleListings, pendingApprovals, reportedCount, featuredCount] =
       await Promise.all([
-        Listing.find(filter).sort(sort).skip(skip).limit(limitNum).lean(),
+        listQuery.lean(),
         Listing.countDocuments(filter),
         ...(skipStats
           ? [0, 0, 0, 0, 0, 0, 0]
