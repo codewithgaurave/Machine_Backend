@@ -11,13 +11,9 @@ flutter run --dart-define=API_ORIGIN=http://127.0.0.1:5000
 
 Repeat the reverse command after reconnecting USB. The API and socket share the same origin.
 
-## Test login
+## SMS login
 
-Only use a private development server and isolated test data. Set NODE_ENV=development and DEV_FIXED_OTP=true there and restart the server. The shared test code 123456 allows anyone who knows a phone number to sign in as that account. Never enable it on a public server.
-
-## Production login
-
-Set NODE_ENV=production, DEV_FIXED_OTP=false, a private JWT_SECRET, SMS_OTP_URL and SMS_OTP_TOKEN on the backend. The SMS gateway must accept an HTTPS POST with bearer authentication and JSON fields phone (including +91) and otp. A 2xx response means accepted. Without a gateway, production SMS sign-in is unavailable. Ensure MongoDB creates the unique brand key and LoginCode expiry indexes.
+Set NODE_ENV=production, a private JWT_SECRET, SMS_OTP_URL and SMS_OTP_TOKEN on the backend. The SMS gateway must accept an HTTPS POST with bearer authentication and JSON fields phone (including +91) and otp. A 2xx response means accepted. Without a gateway, production SMS sign-in is unavailable. Ensure MongoDB creates the unique brand key and LoginCode expiry indexes.
 
 ## Checks
 

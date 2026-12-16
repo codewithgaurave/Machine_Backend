@@ -7,7 +7,7 @@ import {TransportLoad} from '../src/models/TransportLoad.js'
 import {MaterialBrand} from '../src/models/MaterialBrand.js'
 import {sendMaterialQuotation,requestBrand,getMaterialCatalog,checkBrand,reviewBrand} from '../src/controllers/materialController.js'
 import {sendTransportQuotation} from '../src/controllers/transportController.js'
-import {verifyCode} from '../src/middlewares/mobileOtp.js'
+import {sendCode,verifyCode} from '../src/middlewares/mobileOtp.js'
 import mongoose from 'mongoose'
 process.env.JWT_SECRET='local-test-secret'
 process.env.NODE_ENV='test'
@@ -85,21 +85,13 @@ test('pending RMC brands remain private until approved',async t=>{
   assert.ok(res.data.data.specs['RMC Concrete'].brands.includes(name))
 })
 
-test('fixed OTP only works in explicitly enabled development mode',async t=>{
-  t.mock.method(mongoose.model('LoginCode'),'findOneAndDelete',async()=>null)
-  t.mock.method(mongoose.model('LoginCode'),'updateOne',async()=>{})
-  const req={body:{phone,otp:'123456'}}
-  try{
-    process.env.DEV_FIXED_OTP='true'
-    process.env.NODE_ENV='development'
-    let loggedIn=false
-    await verifyCode(req,response(),()=>loggedIn=true)
-    assert.ok(loggedIn)
-    process.env.NODE_ENV='production'
-    const res=response()
-    await verifyCode(req,res,assert.fail)
-    assert.equal(res.code,400)
-  }finally{process.env.NODE_ENV='test';delete process.env.DEV_FIXED_OTP}
+test('missing SMS gateway prevents login',async t=>{
+  const url=process.env.SMS_OTP_URL
+  delete process.env.SMS_OTP_URL
+  t.after(()=>{if(url!==undefined) process.env.SMS_OTP_URL=url})
+  const res=response()
+  await sendCode({body:{phone}},res)
+  assert.equal(res.code,503)
 })
 
 test('API login and cross-account isolation with two simulated customers',async t=>{
@@ -108,9 +100,22 @@ test('API login and cross-account isolation with two simulated customers',async 
   const {Customer}=await import('../src/models/Customer.js')
   const server=express().use(express.json()).use('/api/v1',routes).listen(0,'127.0.0.1')
   await new Promise(resolve=>server.once('listening',resolve))
-  t.after(()=>{server.close();process.env.NODE_ENV='test';delete process.env.DEV_FIXED_OTP})
-  process.env.NODE_ENV='development'
-  process.env.DEV_FIXED_OTP='true'
+  t.after(()=>server.close())
+  const codes=new Map()
+  const model=mongoose.model('LoginCode')
+  t.mock.method(model,'findOneAndUpdate',async (q,v)=>codes.set(q._id,v.digest))
+  t.mock.method(model,'findOneAndDelete',async q=>codes.get(q._id)===q.digest && codes.delete(q._id))
+  const gateway='https://sms.invalid/send'
+  const previous=process.env
+  process.env={...previous,SMS_OTP_URL:gateway,SMS_OTP_TOKEN:'mock'}
+  t.after(()=>{process.env=previous})
+  const originalFetch=globalThis.fetch
+  let sms
+  t.mock.method(globalThis,'fetch',async (url,options)=>{
+    if(url!==gateway) return originalFetch(url,options)
+    sms=JSON.parse(options.body)
+    return {ok:true}
+  })
   const api=(path,token,body)=>fetch('http://127.0.0.1:'+server.address().port+'/api/v1/'+path,{
     method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},
     body:body?JSON.stringify(body):undefined
@@ -119,10 +124,12 @@ test('API login and cross-account isolation with two simulated customers',async 
   assert.equal((await api(profile+phone)).status,401)
   t.mock.method(Customer,'findOne',async query=>({phone:query.$or[0].phone}))
   for(const current of [phone,other]){
+    sms=null
     const sent=await api('auth/owner/send-otp',null,{phone:current})
     assert.equal(sent.status,200)
     assert.equal((await sent.json()).success,true)
-    const response=await api('auth/owner/verify-otp',null,{customer:true,phone:current,otp:'123456'})
+    assert.equal(sms.phone,'+91'+current)
+    const response=await api('auth/owner/verify-otp',null,{customer:true,phone:current,otp:sms.otp})
     assert.equal(response.status,200)
     const {data:{token}}=await response.json()
     const user=await (await api(profile+(current===phone?other:phone),token)).json()

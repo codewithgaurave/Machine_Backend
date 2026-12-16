@@ -3,12 +3,10 @@ import {randomInt,createHmac} from 'node:crypto'
 import {mobile} from './authMiddleware.js'
 import {errorResponse,successResponse} from '../utils/apiResponse.js'
 
-const fixedMode = () => process.env.NODE_ENV==='development' && process.env.DEV_FIXED_OTP==='true'
 export function logOtpConfiguration() {
   const gateway = Boolean(process.env.SMS_OTP_URL?.startsWith('https://') && process.env.SMS_OTP_TOKEN)
   console.info('[otp] startup', {
     development: process.env.NODE_ENV === 'development',
-    fixedMode: fixedMode(),
     gatewayConfigured: gateway,
     revision: process.env.RENDER_GIT_COMMIT?.slice(0, 8) || 'local',
   })
@@ -21,10 +19,6 @@ const hash = (phone,otp) => createHmac('sha256',process.env.JWT_SECRET).update(p
 export async function sendCode(req,res) {
   const phone = mobile(req.body.phone)
   if (!/^[6-9]\d{9}$/.test(phone)) return errorResponse(res,'Enter a valid 10-digit mobile number.',400)
-  if (fixedMode()) {
-    console.info('[otp] send: development response 200')
-    return successResponse(res,'Testing OTP: 123456',{phone})
-  }
   const {SMS_OTP_URL:url,SMS_OTP_TOKEN:token} = process.env
   if (!url?.startsWith('https://') || !token) {
     console.error('[otp] send: SMS configuration missing or invalid 503')
@@ -56,11 +50,6 @@ export async function verifyCode(req,res,next) {
   const phone = mobile(req.body.phone)
   const otp = String(req.body.otp ?? '')
   const valid = /^[6-9]\d{9}$/.test(phone) && /^\d{6}$/.test(otp)
-  if(fixedMode()){
-    if(!valid || otp!=='123456') return errorResponse(res,'Incorrect OTP. Please try again.',400)
-    req.body.phone=phone
-    return next()
-  }
   const query = {_id:phone,expires:{$gt:new Date()},attempts:{$lt:5}}
   if (!valid || !await Code.findOneAndDelete({...query,digest:hash(phone,otp)})) {
     if(valid) await Code.updateOne(query,{$inc:{attempts:1}})
