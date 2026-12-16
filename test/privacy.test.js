@@ -119,6 +119,9 @@ test('API login and cross-account isolation with two simulated customers',async 
   assert.equal((await api(profile+phone)).status,401)
   t.mock.method(Customer,'findOne',async query=>({phone:query.$or[0].phone}))
   for(const current of [phone,other]){
+    const sent=await api('auth/owner/send-otp',null,{phone:current})
+    assert.equal(sent.status,200)
+    assert.equal((await sent.json()).success,true)
     const response=await api('auth/owner/verify-otp',null,{customer:true,phone:current,otp:'123456'})
     assert.equal(response.status,200)
     const {data:{token}}=await response.json()
