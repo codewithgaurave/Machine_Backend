@@ -400,7 +400,7 @@ export const getMyTransportLoads = async (req, res) => {
 // 3. Customer: Find Available Vehicles (Return Load + Verified Vehicles, Owner Phone Masked)
 export const getAvailableVehicles = async (req, res) => {
   try {
-    const { vehicleType, location } = req.query
+    const { vehicleType, location, city, lat, lng, radius } = req.query
     const filter = {
       status: 'Active',
       verificationStatus: { $ne: 'Rejected' },
@@ -425,25 +425,57 @@ export const getAvailableVehicles = async (req, res) => {
         .lean(),
     ])
 
+    const userLat = lat !== undefined && lat !== '' && Number.isFinite(Number(lat)) ? Number(lat) : null
+    const userLng = lng !== undefined && lng !== '' && Number.isFinite(Number(lng)) ? Number(lng) : null
+    const radiusKm = Number.isFinite(Number(radius)) && Number(radius) > 0 ? Number(radius) : 50
+
+    const haversineKm = (lat1, lng1, lat2, lng2) => {
+      if (![lat1, lng1, lat2, lng2].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+        return null
+      }
+      const toRad = (deg) => (deg * Math.PI) / 180
+      const dLat = toRad(lat2 - lat1)
+      const dLng = toRad(lng2 - lng1)
+      const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2
+      return Math.round(6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 10) / 10
+    }
+
     const locRaw = (location || '').trim().toLowerCase()
-    const locTokens = locRaw
-      ? locRaw.split(/[\s,()]+/).map((t) => t.trim()).filter((t) => t.length >= 2)
-      : []
+    const cityRaw = (city || '').trim().toLowerCase()
+    const searchParts = [
+      ...(cityRaw ? [cityRaw] : []),
+      ...locRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 3 && s !== 'india' && !/^\d{6}$/.test(s)),
+    ]
     const matchesLocation = (haystack) => {
-      if (!locRaw) return true
+      if (!locRaw && !cityRaw) return true
       const h = String(haystack || '').toLowerCase()
       if (!h) return false
-      if (h.includes(locRaw)) return true
-      const cityKw = extractCityKeyword(locRaw)
-      if (cityKw.length >= 3 && h.includes(cityKw)) return true
-      return locTokens.length > 0 && locTokens.every((t) => h.includes(t))
+      if (locRaw && h.includes(locRaw)) return true
+      if (cityRaw && h.includes(cityRaw)) return true
+      return searchParts.some((part) => h.includes(part))
     }
 
     const mappedPosts = availPosts
-      .filter((v) =>
-        matchesLocation(`${v.currentLocation || ''} ${v.returnDestination || ''}`)
-      )
-      .map((v) => ({
+      .map((v) => {
+        const dist =
+          userLat != null && userLng != null && v.lat != null && v.lng != null
+            ? haversineKm(userLat, userLng, Number(v.lat), Number(v.lng))
+            : null
+        return { v, dist }
+      })
+      .filter(({ v, dist }) => {
+        const hasGeo = userLat != null && userLng != null
+        const hasText = Boolean(locRaw || cityRaw)
+        if (!hasGeo && !hasText) return true
+        if (hasGeo && dist != null && dist <= radiusKm) return true
+        return hasText && matchesLocation(`${v.currentLocation || ''} ${v.locationCity || ''} ${v.returnDestination || ''}`)
+      })
+      .map(({ v, dist }) => ({
         _id: v._id,
         source: 'availability',
         code: v.availabilityCode,
@@ -455,6 +487,10 @@ export const getAvailableVehicles = async (req, res) => {
         vehicleNumber: v.vehicleNumber,
         loadingCapacity: v.loadingCapacity,
         currentLocation: v.currentLocation,
+        locationCity: v.locationCity || '',
+        lat: v.lat ?? null,
+        lng: v.lng ?? null,
+        distanceKm: dist,
         availableDate: v.availableDate,
         returnDestination: v.returnDestination,
         isReturnLoad: v.isReturnLoad,
@@ -463,10 +499,26 @@ export const getAvailableVehicles = async (req, res) => {
       }))
 
     const mappedListings = verifiedListings
-      .filter((l) =>
-        matchesLocation(`${l.location?.city || ''} ${l.location?.address || ''} ${l.specifications?.routes || ''}`)
-      )
-      .map((l) => ({
+      .map((l) => {
+        const dist =
+          userLat != null && userLng != null && l.location?.lat != null && l.location?.lng != null
+            ? haversineKm(userLat, userLng, Number(l.location.lat), Number(l.location.lng))
+            : null
+        return { l, dist }
+      })
+      .filter(({ l, dist }) => {
+        const hasGeo = userLat != null && userLng != null
+        const hasText = Boolean(locRaw || cityRaw)
+        if (!hasGeo && !hasText) return true
+        if (hasGeo && dist != null && dist <= radiusKm) return true
+        return (
+          hasText &&
+          matchesLocation(
+            `${l.location?.city || ''} ${l.location?.state || ''} ${l.location?.address || ''} ${l.specifications?.routes || ''}`
+          )
+        )
+      })
+      .map(({ l, dist }) => ({
         _id: l._id,
         source: 'listing',
         code: l.listingCode || '',
@@ -478,6 +530,10 @@ export const getAvailableVehicles = async (req, res) => {
         vehicleNumber: l.rcNumber || '',
         loadingCapacity: l.specifications?.capacity || 'Standard',
         currentLocation: l.location?.address || l.location?.city || '',
+        locationCity: l.location?.city || '',
+        lat: l.location?.lat ?? null,
+        lng: l.location?.lng ?? null,
+        distanceKm: dist,
         availableDate: l.minDuration || 'Immediate',
         returnDestination: l.specifications?.routes || '',
         isReturnLoad: false,
@@ -486,8 +542,18 @@ export const getAvailableVehicles = async (req, res) => {
         image: l.image || (Array.isArray(l.images) && l.images[0]) || '',
       }))
 
+    const vehicles = [...mappedPosts, ...mappedListings]
+    if (userLat != null && userLng != null) {
+      vehicles.sort((a, b) => {
+        if (a.distanceKm != null && b.distanceKm != null) return a.distanceKm - b.distanceKm
+        if (a.distanceKm != null) return -1
+        if (b.distanceKm != null) return 1
+        return 0
+      })
+    }
+
     return successResponse(res, 'Available transport vehicles fetched', {
-      vehicles: [...mappedPosts, ...mappedListings],
+      vehicles,
     })
   } catch (error) {
     return errorResponse(res, error.message, 500)
@@ -772,6 +838,9 @@ export const postVehicleAvailability = async (req, res) => {
       vehicleNumber = '',
       loadingCapacity,
       currentLocation,
+      locationCity = '',
+      lat = null,
+      lng = null,
       availableDate,
       returnDestination = '',
       notes = '',
@@ -786,6 +855,8 @@ export const postVehicleAvailability = async (req, res) => {
     }
 
     if (!await activeVehicle(vehicleType)) return errorResponse(res, 'Select an active vehicle type.', 400)
+    const parsedLat = lat !== null && lat !== '' && Number.isFinite(Number(lat)) ? Number(lat) : null
+    const parsedLng = lng !== null && lng !== '' && Number.isFinite(Number(lng)) ? Number(lng) : null
     const doc = await TransportVehicleAvailability.create({
       ownerName: ownerName.trim() || 'Transporter',
       ownerPhone: normalizePhone(ownerPhone),
@@ -794,6 +865,9 @@ export const postVehicleAvailability = async (req, res) => {
       vehicleNumber: vehicleNumber.trim(),
       loadingCapacity: loadingCapacity.toString().trim(),
       currentLocation: currentLocation.trim(),
+      locationCity: locationCity.toString().trim(),
+      lat: parsedLat,
+      lng: parsedLng,
       availableDate: availableDate.toString().trim(),
       returnDestination: returnDestination.toString().trim(),
       isReturnLoad: Boolean(returnDestination && returnDestination.trim()),
