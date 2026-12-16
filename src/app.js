@@ -39,7 +39,7 @@ app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')))
 // Root Route
 app.get('/', (req, res) => {
   res.json({
-    name: 'Machinery Wallah Backend API',
+    name: 'Machine Wallah Backend API',
     version: '1.0.0',
     status: 'online',
     docs: '/api/v1/health',

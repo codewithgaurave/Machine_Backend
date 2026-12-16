@@ -175,7 +175,7 @@ export const createMachine = async (req, res) => {
 
     if (machine.category) {
       await Category.findOneAndUpdate(
-        { name: machine.category },
+        { name: machine.category, categoryType: machine.listingType === 'Buy' ? 'sell' : 'rent' },
         { $inc: { machinesCount: 1 } }
       ).catch(() => {})
     }
@@ -271,7 +271,7 @@ export const deleteMachine = async (req, res) => {
 
     if (machine.category) {
       await Category.findOneAndUpdate(
-        { name: machine.category, machinesCount: { $gt: 0 } },
+        { name: machine.category, categoryType: machine.listingType === 'Buy' ? 'sell' : 'rent', machinesCount: { $gt: 0 } },
         { $inc: { machinesCount: -1 } }
       ).catch(() => {})
     }

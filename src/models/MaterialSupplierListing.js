@@ -1,17 +1,5 @@
 import mongoose from 'mongoose'
 
-export const MATERIAL_CATEGORIES = [
-  'RMC Concrete',
-  'Cement',
-  'Sand',
-  'Gitti',
-  'Steel/TMT',
-  'Bricks',
-  'AAC Blocks',
-  'Soil',
-  'Other Materials',
-]
-
 const materialSupplierListingSchema = new mongoose.Schema(
   {
     supplierCode: { type: String, unique: true, index: true, trim: true },
@@ -28,7 +16,7 @@ const materialSupplierListingSchema = new mongoose.Schema(
     materialCategory: {
       type: String,
       required: true,
-      enum: MATERIAL_CATEGORIES,
+      trim: true,
       index: true,
     },
     materialName: { type: String, default: '', trim: true },

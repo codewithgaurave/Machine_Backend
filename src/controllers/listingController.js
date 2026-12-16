@@ -1,7 +1,15 @@
+import { Category } from '../models/Category.js'
+import {mobile,isOwnListing} from '../middlewares/authMiddleware.js'
 import { Listing } from '../models/Listing.js'
 import { Enquiry } from '../models/Enquiry.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 import { notifyOwnerOnListingStatusChange } from '../utils/ownerNotificationService.js'
+
+const listingForViewer = (req, listing) => {
+  if (req.user && !req.mobile) return listing
+  const {ownerPhone, contactPhone, ...publicFields} = listing
+  return {...publicFields, isOwnListing:isOwnListing(req,listing)}
+}
 
 /**
  * Helper to normalize location object with optional lat & lng
@@ -72,7 +80,8 @@ export const getListings = async (req, res) => {
     } = req.query
 
     const filter = {}
-    const andConditions = []
+    if(!req.user || req.mobile) filter.$and=[{status:'Active',approvalStatus:'Approved',availability:{$ne:'Sold'}}]
+    const andConditions = filter.$and ?? []
 
     // Geo Nearby Filter (latitude & longitude)
     const userLat = lat != null && lat !== '' ? Number(lat) : null
@@ -268,7 +277,7 @@ export const getListings = async (req, res) => {
       ])
 
     return successResponse(res, 'Listings retrieved successfully', {
-      listings,
+      listings: listings.map(item => listingForViewer(req,item)),
       pagination: {
         total: totalFiltered,
         page: pageNum,
@@ -304,13 +313,15 @@ export const getListingById = async (req, res) => {
       return errorResponse(res, 'Listing not found', 404)
     }
 
+    if ((!req.user || req.mobile) && (!req.mobile || mobile(listing.ownerPhone)!==req.mobile) &&
+      (listing.availability==='Sold' || listing.status!=='Active' || listing.approvalStatus!=='Approved')) return errorResponse(res,'Listing unavailable.',404)
     // Attach dynamic enquiries count strictly by listingId
     const enqCount = await Enquiry.countDocuments({
       listingId: listing._id,
     })
     listing.enquiriesCount = enqCount
 
-    return successResponse(res, 'Listing retrieved successfully', listing)
+    return successResponse(res, 'Listing retrieved successfully', listingForViewer(req,listing))
   } catch (error) {
     return errorResponse(res, error.message, 500)
   }
@@ -431,6 +442,27 @@ export const createListing = async (req, res) => {
 /**
  * Update existing listing
  */
+export const markListingSold = async (req,res) => {
+  try {
+    const {id} = req.params
+    if (!/^[a-f0-9]{24}$/i.test(id)) return errorResponse(res,'Invalid listing ID.',400)
+    const item = await Listing.findById(id).select('ownerPhone availability').lean()
+    if (!item || mobile(item.ownerPhone) !== req.mobile) return errorResponse(res,'Listing unavailable.',404)
+    if (item.availability !== 'Sold') {
+      const result = await Listing.updateOne(
+        {_id:id,ownerPhone:item.ownerPhone,availability:{$ne:'Sold'}},
+        {$set:{availability:'Sold',status:'Inactive'},
+         $push:{history:{action:'Marked as sold',author:'Owner'}}},
+        {runValidators:true}
+      )
+      if (!result.matchedCount) return errorResponse(res,'Listing changed. Refresh and try again.',409)
+    }
+    return successResponse(res,'Listing marked as sold.',{id,availability:'Sold'})
+  } catch {
+    return errorResponse(res,'Could not mark listing as sold. Please try again.',500)
+  }
+}
+
 export const updateListing = async (req, res) => {
   try {
     const listing = await Listing.findById(req.params.id)
@@ -438,7 +470,12 @@ export const updateListing = async (req, res) => {
       return errorResponse(res, 'Listing not found', 404)
     }
 
+    if(req.mobile && mobile(listing.ownerPhone)!==req.mobile) return errorResponse(res,'You can only edit your own listing.',403)
     const updateData = { ...req.body }
+    if(req.mobile) {
+      const allowed = ['title','description','category','images','image','rateOrPrice','location','brand','model','year','modelYear','rateUnit','securityDeposit','minDuration','hoursUsed','condition','specifications','details','features']
+      for (const key of Object.keys(updateData)) if (!allowed.includes(key)) delete updateData[key]
+    }
 
     if (updateData.image && (!updateData.images || updateData.images.length === 0)) {
       updateData.images = [updateData.image]
@@ -727,6 +764,11 @@ export const removePromotion = async (req, res) => {
  */
 export const createRentListing = async (req, res) => {
   try {
+    const amount=Number(String(req.body.rentRate??'').replace(/[\u20B9,]/g,'').trim())
+    if(!Number.isFinite(amount) || amount<=0) return errorResponse(res,'Enter a price or rate greater than zero.',400)
+    if(!String(req.body.location??'').trim()) return errorResponse(res,'Please enter a location.',400)
+    if(req.body.year && (!Number.isInteger(+req.body.year) || +req.body.year < 1900 || +req.body.year > new Date().getFullYear()))
+      return errorResponse(res,'Enter a valid manufacturing year.',400)
     const {
       brand,
       model,
@@ -789,6 +831,11 @@ export const createRentListing = async (req, res) => {
  */
 export const createSellListing = async (req, res) => {
   try {
+    const amount=Number(String(req.body.price??'').replace(/[\u20B9,]/g,'').trim())
+    if(!Number.isFinite(amount) || amount<=0) return errorResponse(res,'Enter a price or rate greater than zero.',400)
+    if(!String(req.body.location??'').trim()) return errorResponse(res,'Please enter a location.',400)
+    if(req.body.year && (!Number.isInteger(+req.body.year) || +req.body.year < 1900 || +req.body.year > new Date().getFullYear()))
+      return errorResponse(res,'Enter a valid manufacturing year.',400)
     const {
       brand,
       model,
@@ -849,6 +896,11 @@ export const createSellListing = async (req, res) => {
  */
 export const createTransportListing = async (req, res) => {
   try {
+    const amount=Number(String(req.body.ratePerKm??'').replace(/[\u20B9,]/g,'').trim())
+    if(!Number.isFinite(amount) || amount<=0) return errorResponse(res,'Enter a price or rate greater than zero.',400)
+    if(!String(req.body.location??'').trim()) return errorResponse(res,'Please enter a location.',400)
+    if(req.body.year && (!Number.isInteger(+req.body.year) || +req.body.year < 1900 || +req.body.year > new Date().getFullYear()))
+      return errorResponse(res,'Enter a valid manufacturing year.',400)
     const {
       vehicleType,
       brand,
@@ -867,6 +919,9 @@ export const createTransportListing = async (req, res) => {
       documents = {},
     } = req.body
 
+    if (typeof vehicleType !== 'string' || !await Category.exists({categoryType:'transport',status:'Active', name:vehicleType})) {
+      return errorResponse(res, 'Select an active vehicle type.', 400)
+    }
     const ownerName = req.user?.name || req.body.ownerName || 'Transport Operator'
     const ownerPhone = (req.user?.phone || req.body.ownerPhone || '').toString().replace('+91', '').replace(/\s/g, '').trim()
 
@@ -914,6 +969,11 @@ export const createTransportListing = async (req, res) => {
  */
 export const createMaterialListing = async (req, res) => {
   try {
+    const amount=Number(String(req.body.unitPrice??'').replace(/[\u20B9,]/g,'').trim())
+    if(!Number.isFinite(amount) || amount<=0) return errorResponse(res,'Enter a price or rate greater than zero.',400)
+    if(!String(req.body.location??'').trim()) return errorResponse(res,'Please enter a location.',400)
+    if(req.body.year && (!Number.isInteger(+req.body.year) || +req.body.year < 1900 || +req.body.year > new Date().getFullYear()))
+      return errorResponse(res,'Enter a valid manufacturing year.',400)
     const {
       materialName,
       materialCategory,
@@ -943,7 +1003,7 @@ export const createMaterialListing = async (req, res) => {
     const newListing = await Listing.create({
       title,
       subtitle: `Category: ${materialCategory || 'Construction Material'} • Min Order: ${minOrder}`,
-      category: 'Construction Material',
+      category: materialCategory,
       type: 'MaterialSupply',
       rateOrPrice: unitPrice ? `₹${unitPrice}/${supplyUnit}` : '₹3,800/Ton',
       rateUnit: `per ${supplyUnit}`,

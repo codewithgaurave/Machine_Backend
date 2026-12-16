@@ -9,8 +9,7 @@ const transportLoadSchema = new mongoose.Schema(
     category: {
       type: String,
       required: true,
-      enum: ['Construction Machine', 'Construction Material', 'Other Items'],
-      default: 'Construction Machine',
+      trim: true,
     },
     pickupLocation: { type: String, required: true, trim: true },
     dropLocation: { type: String, required: true, trim: true },
@@ -18,16 +17,7 @@ const transportLoadSchema = new mongoose.Schema(
     vehicleType: {
       type: String,
       required: true,
-      enum: [
-        'Low Bed Trailer',
-        'Semi Low Bed Trailer',
-        'Flat Bed Trailer',
-        'Hyva / Dumper',
-        'Truck',
-        'Pickup / Mini Truck',
-        'Suggest Me Vehicle',
-      ],
-      default: 'Low Bed Trailer',
+      trim: true,
     },
     suggestedVehicleType: { type: String, default: '' },
     machineName: { type: String, required: true, trim: true },

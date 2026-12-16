@@ -1,6 +1,8 @@
+import { publicListing, appOnly, ownerOnly, protect } from '../middlewares/authMiddleware.js'
+import {requestBrand, reviewBrand, checkBrand} from '../controllers/materialController.js'
 import express from 'express'
 import {
-  getMaterialCatalog,
+  getMaterialCatalog, requestMaterialCategory, checkMaterialCategory,
   createMaterialRequirement,
   getMyMaterialRequirements,
   getRequirementQuotations,
@@ -21,27 +23,30 @@ import {
   adminUpdateMaterialQuotation,
   adminUpdateMaterialOrder,
 } from '../controllers/materialController.js'
-import { protect } from '../middlewares/authMiddleware.js'
 
 const router = express.Router()
 
 // Shared / Customer Routes
+router.post('/categories', ownerOnly, requestMaterialCategory)
+router.post('/options',appOnly,requestBrand)
+router.post('/brands',appOnly,requestBrand)
+router.patch('/admin/brands/:id',protect,reviewBrand)
 router.get('/catalog', getMaterialCatalog)
-router.get('/suppliers', browseMaterialSuppliers)
-router.post('/requirements', createMaterialRequirement)
-router.get('/requirements/my', getMyMaterialRequirements)
-router.get('/requirements/:reqId/quotations', getRequirementQuotations)
-router.get('/quotations/my', getMyMaterialQuotations)
-router.post('/orders/confirm', confirmMaterialOrder)
-router.get('/orders/my', getMyMaterialOrders)
+router.get('/suppliers', publicListing, browseMaterialSuppliers)
+router.post('/requirements', appOnly, checkMaterialCategory, checkBrand, createMaterialRequirement)
+router.get('/requirements/my', appOnly, getMyMaterialRequirements)
+router.get('/requirements/:reqId/quotations', appOnly, getRequirementQuotations)
+router.get('/quotations/my', appOnly, getMyMaterialQuotations)
+router.post('/orders/confirm', appOnly, confirmMaterialOrder)
+router.get('/orders/my', appOnly, getMyMaterialOrders)
 
 // Supplier / Owner Routes
-router.post('/supplier/listings', addSupplierMaterial)
-router.get('/supplier/listings/my', getMySupplierMaterials)
-router.patch('/supplier/listings/:id', updateSupplierStockAndRate)
-router.get('/requirements/open', findCustomerRequirementsForSupplier)
-router.post('/quotations', sendMaterialQuotation)
-router.get('/records/my', getSupplierMaterialRecords)
+router.post('/supplier/listings', appOnly, checkMaterialCategory, checkBrand, addSupplierMaterial)
+router.get('/supplier/listings/my', appOnly, getMySupplierMaterials)
+router.patch('/supplier/listings/:id', appOnly, updateSupplierStockAndRate)
+router.get('/requirements/open', appOnly, findCustomerRequirementsForSupplier)
+router.post('/quotations', appOnly, sendMaterialQuotation)
+router.get('/records/my', appOnly, getSupplierMaterialRecords)
 
 // Admin Panel Material Division Routes (JWT Protected)
 router.use('/admin', protect)

@@ -1,5 +1,5 @@
 import mongoose from 'mongoose'
-import { MATERIAL_CATEGORIES } from './MaterialSupplierListing.js'
+
 
 const materialRequirementSchema = new mongoose.Schema(
   {
@@ -10,7 +10,7 @@ const materialRequirementSchema = new mongoose.Schema(
     materialCategory: {
       type: String,
       required: true,
-      enum: MATERIAL_CATEGORIES,
+      trim: true,
       index: true,
     },
     grade: { type: String, default: '', trim: true },

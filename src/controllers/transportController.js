@@ -1,3 +1,5 @@
+import { Category } from '../models/Category.js'
+import { mobile, isOwnListing } from '../middlewares/authMiddleware.js'
 import { TransportLoad } from '../models/TransportLoad.js'
 import { TransportVehicleAvailability } from '../models/TransportVehicleAvailability.js'
 import { TransportQuotation } from '../models/TransportQuotation.js'
@@ -10,8 +12,7 @@ import { Notification } from '../models/Notification.js'
 import { sendPushNotification } from '../utils/fcmService.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
-const normalizePhone = (raw = '') =>
-  raw.toString().replace(/^\+91/, '').replace(/\s+/g, '').replace(/-/g, '').trim()
+const normalizePhone = mobile
 
 const maskPhone = (allowed) => (allowed ? null : 'Contact via Admin')
 
@@ -20,27 +21,28 @@ const extractCityKeyword = (loc = '') => {
   return firstPart.length >= 3 ? firstPart : loc.toString().trim().toLowerCase()
 }
 
-export const suggestVehicleForLoad = ({ category = '', machineName = '', weight = '' }) => {
-  const lowerCat = category.toLowerCase()
-  const lowerName = machineName.toLowerCase()
-  const numericWeight = parseFloat((weight || '').toString().replace(/[^\d.]/g, '')) || 0
+const activeVehicle = name => typeof name === 'string' && Category.exists({name,categoryType:'transport',status:'Active'})
 
-  if (lowerCat.includes('material') && (lowerName.includes('sand') || lowerName.includes('gitti') || lowerName.includes('aggregate') || lowerName.includes('soil'))) {
-    return 'Hyva / Dumper'
+// Leave unmatched loads for manual review instead of guessing a vehicle name.
+export const suggestVehicleForLoad = ({ machineName, weight }, vehicles) => {
+  const quantity = String(weight).trim().match(/^(\d+(?:\.\d+)?)\s*(kg|tons?|tonnes?|t)$/i)
+  const tons = quantity ? Number(quantity[1]) / (quantity[2].toLowerCase() === 'kg' ? 1000 : 1) : null
+  const terms = String(machineName).toLowerCase().split(/[^\p{L}\p{N}\p{M}]+/u).filter(word => word.length >= 3)
+  let best = ''
+  let highest = 0
+  for (const vehicle of vehicles) {
+    const range = vehicle.capacity?.trim().match(/^(?:(\d+(?:\.\d+)?)\s*[-\u2013]\s*)?(\d+(?:\.\d+)?)\s*(tons?|tonnes?|t)$/i)
+    if (tons && (!range || tons < Number(range[1] || 0) || tons > Number(range[2]))) continue
+    const text = (vehicle.name + ' ' + vehicle.description).toLowerCase()
+    const score = terms.filter(word => text.includes(word)).length
+    if (score > highest) {
+      highest = score
+      best = vehicle.name
+    } else if (score === highest) {
+      best = ''
+    }
   }
-  if (numericWeight >= 22 || lowerName.includes('excavator') || lowerName.includes('poclain') || lowerName.includes('roller') || lowerName.includes('grader') || lowerName.includes('jcb')) {
-    return 'Low Bed Trailer'
-  }
-  if (numericWeight >= 12 || lowerName.includes('crane') || lowerName.includes('loader')) {
-    return 'Semi Low Bed Trailer'
-  }
-  if (numericWeight > 0 && numericWeight <= 5) {
-    return 'Pickup / Mini Truck'
-  }
-  if (lowerName.includes('container') || lowerName.includes('generator') || lowerName.includes('pipe')) {
-    return 'Flat Bed Trailer'
-  }
-  return 'Truck'
+  return best
 }
 
 const sendTransportPush = async ({
@@ -49,13 +51,14 @@ const sendTransportPush = async ({
   title,
   body,
   data = {},
-  broadcastIfNoTokens = false,
 }) => {
   try {
     const cleanPhones = [...new Set((phones || []).map(normalizePhone).filter(Boolean))]
-    const phoneRegexes = cleanPhones.map((p) => new RegExp(p, 'i'))
+    
 
-    await Notification.create({
+    const notice = await Notification.create({
+      targetScreen:data?.targetScreen,
+      recipientPhones: cleanPhones,
       title,
       message: body,
       type: 'Push',
@@ -65,42 +68,13 @@ const sendTransportPush = async ({
       isRead: false,
     })
 
+    data = {...data, notificationId:String(notice._id), audience:notice.targetAudience}
     const tokens = new Set()
 
-    if (phoneRegexes.length > 0) {
-      if (role === 'owner') {
-        const owners = await Owner.find({ phone: { $in: phoneRegexes } }, 'fcmTokens').lean()
-        owners.forEach((o) => (o.fcmTokens || []).forEach((t) => t && tokens.add(t)))
-      } else {
-        const customers = await Customer.find({ phone: { $in: phoneRegexes } }, 'fcmTokens fcmToken').lean()
-        customers.forEach((c) => {
-          if (c.fcmToken) tokens.add(c.fcmToken)
-          ;(c.fcmTokens || []).forEach((t) => t && tokens.add(t))
-        })
-      }
-
-      const dTokens = await DeviceToken.find({ phone: { $in: phoneRegexes } }, 'token').lean()
-      dTokens.forEach((d) => d.token && tokens.add(d.token))
+    if (cleanPhones.length > 0) {
+      const devices = await DeviceToken.find({phone:{$in:cleanPhones},verified:true,role},'token').lean()
+      devices.forEach(d=>tokens.add(d.token))
     }
-
-    if (tokens.size === 0 && broadcastIfNoTokens) {
-      if (role === 'owner') {
-        const allOwners = await Owner.find({}, 'fcmTokens').lean()
-        allOwners.forEach((o) => (o.fcmTokens || []).forEach((t) => t && tokens.add(t)))
-      } else {
-        const allCustomers = await Customer.find({}, 'fcmTokens fcmToken').lean()
-        allCustomers.forEach((c) => {
-          if (c.fcmToken) tokens.add(c.fcmToken)
-          ;(c.fcmTokens || []).forEach((t) => t && tokens.add(t))
-        })
-      }
-      const fallbackDevices = await DeviceToken.find(
-        { role: { $in: [role, 'all'] } },
-        'token'
-      ).lean()
-      fallbackDevices.forEach((d) => d.token && tokens.add(d.token))
-    }
-
     const tokenList = Array.from(tokens).filter((t) => typeof t === 'string' && t.trim().length > 10)
     if (tokenList.length > 0) {
       await sendPushNotification({
@@ -121,9 +95,10 @@ const notifyOwnersForLoad = async (load, specificPhones = null) => {
   try {
     const targetVehicle =
       load.vehicleType === 'Suggest Me Vehicle'
-        ? load.suggestedVehicleType || 'Low Bed Trailer'
+        ? load.suggestedVehicleType
         : load.vehicleType
 
+    if (!targetVehicle) return
     const pickupKey = extractCityKeyword(load.pickupLocation)
     const dropKey = extractCityKeyword(load.dropLocation)
 
@@ -170,6 +145,7 @@ const notifyOwnersForLoad = async (load, specificPhones = null) => {
     }
 
     const title = `🚛 New Matching Load: ${load.machineName}`
+    matchedPhones.delete(mobile(load.customerPhone))
     const message = `${load.pickupLocation} → ${load.dropLocation} • ${targetVehicle}${load.weight ? ` (${load.weight})` : ''} • ${load.tripType} on ${load.transportDate}. Tap Find Load to send your quotation!`
 
     await sendTransportPush({
@@ -177,7 +153,6 @@ const notifyOwnersForLoad = async (load, specificPhones = null) => {
       role: 'owner',
       title,
       body: message,
-      broadcastIfNoTokens: !specificPhones,
       data: {
         type: 'transport_load_match',
         loadId: load._id.toString(),
@@ -194,6 +169,41 @@ const notifyOwnersForLoad = async (load, specificPhones = null) => {
 
 // ==================== CUSTOMER ENDPOINTS ====================
 
+async function loadOptions(category, withImages = false) {
+  if (typeof category !== 'string') return null
+  const group = await Category.findOne({categoryType:'transport_load',status:'Active',name:category})
+    .select(withImages ? 'loadSource loadItems loadImages image' : 'loadSource loadItems').lean()
+  if (!group) return null
+  const types = {machines:['rent','sell'], materials:['material']}[group.loadSource]
+  const custom = new Map((group.loadImages || []).map(entry => [entry.name,entry.image]))
+  const rows = types
+    ? await Category.find({categoryType:{$in:types},status:'Active'})
+      .select(withImages ? 'name image' : 'name').sort({categoryType:1}).lean()
+    : (group.loadItems || []).map(name => ({name, image:custom.get(name)}))
+  const unique = new Map()
+  for (const row of rows) {
+    const name = row.name.trim()
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (!unique.has(key)) unique.set(key, {name, image:row.image})
+    else if (!unique.get(key).image) unique.get(key).image = row.image
+  }
+  const entries = [...unique.values()].sort((a,b)=>a.name.localeCompare(b.name))
+  return {
+    items:entries.map(row=>row.name),
+    allowManual:!types,
+    ...(withImages && {images:Object.fromEntries(entries.map(row=>[row.name,row.image || group.image || '']))}),
+  }
+}
+
+export async function getLoadItems(req,res,next) {
+  try {
+    const options = await loadOptions(req.query.category,true)
+    if (!options) return errorResponse(res, 'This load category is unavailable. Please refresh.', 404)
+    return successResponse(res, 'Load items retrieved', options)
+  } catch (error) { return next(error) }
+}
+
 // 1. Customer: Post Load Requirement
 export const createTransportLoad = async (req, res) => {
   try {
@@ -201,11 +211,11 @@ export const createTransportLoad = async (req, res) => {
       customerName = 'Customer',
       customerPhone,
       customerEmail = '',
-      category = 'Construction Machine',
+      category,
       pickupLocation,
       dropLocation,
       extraStops = [],
-      vehicleType = 'Low Bed Trailer',
+      vehicleType,
       machineName,
       weight = '',
       quantity = '1',
@@ -225,10 +235,21 @@ export const createTransportLoad = async (req, res) => {
       )
     }
 
-    const suggestedVehicleType =
-      vehicleType === 'Suggest Me Vehicle'
-        ? suggestVehicleForLoad({ category, machineName, weight })
-        : vehicleType
+    const [activeLoad, types] = await Promise.all([
+      loadOptions(category),
+      Category.find({categoryType:'transport',status:'Active'}).select('name description capacity').lean(),
+    ])
+    if (!activeLoad) return errorResponse(res, 'Please select an active load category.', 400)
+    if (typeof machineName !== 'string' || !machineName.trim() ||
+        (!activeLoad.allowManual && !activeLoad.items.includes(machineName.trim())) ||
+        (activeLoad.allowManual && machineName.trim().length > 120)) {
+      return errorResponse(res, 'Choose a valid item for this load category.', 400)
+    }
+    const suggest = vehicleType === 'Suggest Me Vehicle'
+    if (!types.length || (!suggest && !types.some(item => item.name === vehicleType))) {
+      return errorResponse(res, 'Please select an active vehicle type.', 400)
+    }
+    const suggestedVehicleType = suggest ? suggestVehicleForLoad({machineName, weight}, types) : vehicleType
 
     const load = await TransportLoad.create({
       customerName: customerName.trim() || 'Customer',
@@ -309,14 +330,19 @@ export const getAvailableVehicles = async (req, res) => {
       status: 'Active',
       verificationStatus: { $ne: 'Rejected' },
     }
-    if (vehicleType && vehicleType !== 'All' && vehicleType !== 'Suggest Me Vehicle') {
-      filter.vehicleType = vehicleType
-    }
+    const activeTypes = await Category.distinct('name', {categoryType:'transport', status:'Active'})
+    const names = vehicleType && vehicleType !== 'All' && vehicleType !== 'Suggest Me Vehicle'
+      ? activeTypes.filter(name => name === vehicleType) : activeTypes
+    filter.vehicleType = { $in: names }
 
     const [availPosts, verifiedListings] = await Promise.all([
       TransportVehicleAvailability.find(filter).sort({ createdAt: -1 }).lean(),
       Listing.find({
         type: 'Transport',
+        $or: [
+          {'specifications.vehicleType': filter.vehicleType},
+          {'specifications.vehicleType': {$exists:false}, category:filter.vehicleType},
+        ],
         status: 'Active',
         approvalStatus: 'Approved',
       })
@@ -339,6 +365,7 @@ export const getAvailableVehicles = async (req, res) => {
         source: 'availability',
         code: v.availabilityCode,
         ownerName: v.ownerName,
+        isOwnListing: isOwnListing(req, v),
         ownerPhone: 'Contact via Admin',
         phoneHidden: true,
         vehicleType: v.vehicleType,
@@ -354,10 +381,6 @@ export const getAvailableVehicles = async (req, res) => {
 
     const mappedListings = verifiedListings
       .filter((l) => {
-        if (vehicleType && vehicleType !== 'All' && vehicleType !== 'Suggest Me Vehicle') {
-          const vt = (l.specifications?.vehicleType || '').toLowerCase()
-          if (!vt.includes(vehicleType.toLowerCase().split(' ')[0])) return false
-        }
         if (locLower) {
           const locStr = `${l.location?.city || ''} ${l.location?.address || ''}`.toLowerCase()
           if (!locStr.includes(locLower)) return false
@@ -369,9 +392,10 @@ export const getAvailableVehicles = async (req, res) => {
         source: 'listing',
         code: l.listingCode || '',
         ownerName: l.ownerName || 'Verified Transporter',
+        isOwnListing: isOwnListing(req, l),
         ownerPhone: 'Contact via Admin',
         phoneHidden: true,
-        vehicleType: l.specifications?.vehicleType || l.title || 'Truck',
+        vehicleType: l.specifications?.vehicleType || l.category,
         vehicleNumber: l.rcNumber || '',
         loadingCapacity: l.specifications?.capacity || 'Standard',
         currentLocation: l.location?.address || l.location?.city || '',
@@ -396,6 +420,7 @@ export const getLoadQuotations = async (req, res) => {
   try {
     const { loadId } = req.params
     const load = await TransportLoad.findById(loadId).lean()
+    if (load && mobile(load.customerPhone) !== req.mobile) return errorResponse(res,'This request belongs to another account.',403)
     if (!load) {
       return errorResponse(res, 'Transport load not found', 404)
     }
@@ -407,7 +432,7 @@ export const getLoadQuotations = async (req, res) => {
       .sort({ quotedPrice: 1, createdAt: -1 })
       .lean()
 
-    const sanitizedQuotes = quotes.map((q) => ({
+    const sanitizedQuotes = quotes.filter(q => mobile(q.ownerPhone) !== req.mobile).map((q) => ({
       ...q,
       ownerPhone: load.adminContactAllowed ? q.ownerPhone : 'Contact via Admin',
       phoneHidden: !load.adminContactAllowed,
@@ -449,7 +474,7 @@ export const getCustomerQuotations = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean()
 
-    const sanitized = quotes.map((q) => {
+    const sanitized = quotes.filter(q => mobile(q.ownerPhone) !== req.mobile).map((q) => {
       const parentLoad = loadMap.get(q.loadId?.toString()) || {}
       return {
         ...q,
@@ -481,6 +506,12 @@ export const confirmTransportBooking = async (req, res) => {
     if (!load) return errorResponse(res, 'Load not found', 404)
     if (!quotation) return errorResponse(res, 'Quotation not found', 404)
 
+    if (mobile(load.customerPhone) !== req.mobile || String(quotation.loadId) !== String(load._id))
+      return errorResponse(res,'This quote does not belong to your request.',403)
+    if (mobile(quotation.ownerPhone) === req.mobile)
+      return errorResponse(res, 'You cannot place an order on your own listing.', 403)
+    if (!['Open','Matched','Quoted'].includes(load.status) || !['Pending','Forwarded'].includes(quotation.status))
+      return errorResponse(res,'This quote is no longer available.',409)
     quotation.status = 'Accepted'
     await quotation.save()
 
@@ -585,7 +616,7 @@ export const getOpenLoadsForOwner = async (req, res) => {
     const cleanOwnerPhone = normalizePhone(req.query.ownerPhone || req.user?.phone || '')
     const { vehicleType, origin, destination } = req.query
 
-    const filter = { status: { $in: ['Open', 'Quoted', 'Matched'] } }
+    const filter = { customerPhone: { $ne:req.mobile }, status: { $in: ['Open', 'Quoted', 'Matched'] } }
     if (vehicleType && vehicleType !== 'All') {
       filter.$or = [{ vehicleType }, { suggestedVehicleType: vehicleType }]
     }
@@ -613,6 +644,7 @@ export const getOpenLoadsForOwner = async (req, res) => {
 
     const filteredLoads = loads
       .filter((l) => {
+        if (mobile(l.customerPhone) === req.mobile) return false
         if (originLower && !(l.pickupLocation || '').toLowerCase().includes(originLower)) return false
         if (destLower && !(l.dropLocation || '').toLowerCase().includes(destLower)) return false
         return true
@@ -657,7 +689,7 @@ export const postVehicleAvailability = async (req, res) => {
       ownerName = 'Transporter',
       ownerPhone,
       listingId = null,
-      vehicleType = 'Low Bed Trailer',
+      vehicleType,
       vehicleNumber = '',
       loadingCapacity,
       currentLocation,
@@ -674,6 +706,7 @@ export const postVehicleAvailability = async (req, res) => {
       )
     }
 
+    if (!await activeVehicle(vehicleType)) return errorResponse(res, 'Select an active vehicle type.', 400)
     const doc = await TransportVehicleAvailability.create({
       ownerName: ownerName.trim() || 'Transporter',
       ownerPhone: normalizePhone(ownerPhone),
@@ -787,20 +820,22 @@ export const sendTransportQuotation = async (req, res) => {
     const load = await TransportLoad.findById(loadId)
     if (!load) return errorResponse(res, 'Transport load not found', 404)
 
-    const numericPrice = Number(quotedPrice.toString().replace(/[^\d.]/g, ''))
-    if (!numericPrice || isNaN(numericPrice)) {
+    if (mobile(load.customerPhone) === req.mobile)
+      return errorResponse(res,'You cannot submit a quotation on your own post.',403)
+    if (!['Open','Matched','Quoted'].includes(load.status))
+      return errorResponse(res,'This request is closed.',409)
+    const numericPrice = Number(quotedPrice)
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
       return errorResponse(res, 'Please enter a valid numeric quotedPrice', 400)
     }
 
+    const quotedType = vehicleType || (load.vehicleType === 'Suggest Me Vehicle' ? load.suggestedVehicleType : load.vehicleType)
+    if (!await activeVehicle(quotedType)) return errorResponse(res, 'Select an active vehicle type.', 400)
     const quotation = await TransportQuotation.create({
       loadId: load._id,
       ownerName: ownerName.trim() || 'Transporter',
       ownerPhone: normalizePhone(ownerPhone),
-      vehicleType:
-        vehicleType ||
-        (load.vehicleType === 'Suggest Me Vehicle'
-          ? load.suggestedVehicleType || 'Low Bed Trailer'
-          : load.vehicleType),
+      vehicleType: quotedType,
       vehicleNumber: vehicleNumber.trim(),
       quotedPrice: numericPrice,
       estimatedDelivery: estimatedDelivery.trim(),
@@ -999,6 +1034,7 @@ export const adminMatchLoadAndVehicle = async (req, res) => {
     if (!load) return errorResponse(res, 'Load not found', 404)
     if (!vehicle) return errorResponse(res, 'Vehicle availability not found', 404)
 
+    if (mobile(load.customerPhone) === mobile(vehicle.ownerPhone)) return errorResponse(res,'Cannot match a user with their own post.',409)
     load.status = 'Matched'
     load.matchedVehicleId = vehicle._id
     await load.save()
@@ -1035,7 +1071,11 @@ export const adminUpdateQuotation = async (req, res) => {
     const { id } = req.params
     const updates = {}
     if (req.body.status !== undefined) updates.status = req.body.status
-    if (req.body.quotedPrice !== undefined) updates.quotedPrice = Number(req.body.quotedPrice)
+    if (req.body.quotedPrice !== undefined) {
+      const price=Number(req.body.quotedPrice)
+      if(!Number.isFinite(price)||price<=0) return errorResponse(res,'Enter a quotation price greater than zero.',400)
+      updates.quotedPrice=price
+    }
     if (req.body.adminNotes !== undefined) updates.adminNotes = req.body.adminNotes
 
     const updated = await TransportQuotation.findByIdAndUpdate(id, updates, { new: true }).populate('loadId')

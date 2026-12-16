@@ -49,6 +49,58 @@ export const updateNotificationStatus = async (req, res) => {
 }
 
 // 2. Get Notifications with filters and pagination
+// Switching back to customer keeps the owner JWT. A customer JWT can
+// never opt into the owner inbox without completing the owner switch.
+function activeRole(req) {
+  const requested = req.body?.role ?? req.query?.role
+  return req.user.role === 'Owner' && requested !== 'customer' ? 'owner' : 'customer'
+}
+
+function inboxFilter(req) {
+  const phone = req.mobile
+  const audience = activeRole(req) === 'owner' ? 'Owners' : 'Customers'
+  return {
+    status:'Delivered',
+    deletedBy:{$ne:phone},
+    $and:[{$or:[
+      {recipientPhones:phone,targetAudience:audience},
+      {broadcast:true,targetAudience:{$in:['All Users',audience]}},
+    ]}],
+  }
+}
+
+// Atomic per-recipient claims prevent overlapping reconnect and login reminders.
+export async function updateInbox(req,res) {
+  try {
+    const {action,id} = req.body
+    const query = inboxFilter(req)
+    if (action === 'sync' || action === 'announce') {
+      query.readBy = {$ne:req.mobile}
+      query.announcedTo = {$ne:req.mobile}
+    } else if (!['read','readAll','delete','restore'].includes(action)) {
+      return errorResponse(res,'Invalid inbox action',400)
+    }
+    if (['read','announce','delete','restore'].includes(action)) {
+      if (typeof id !== 'string' || !/^[a-f0-9]{24}$/i.test(id)) return errorResponse(res,'Invalid notification',400)
+      query._id = id
+    }
+    if (action === 'delete' || action === 'restore') {
+      const restore = action === 'restore'
+      if (restore) query.deletedBy = req.mobile
+      const update = restore ? {$pull:{deletedBy:req.mobile}} : {$addToSet:{deletedBy:req.mobile}}
+      const result = await Notification.updateOne(query,update,{timestamps:false})
+      if (!result.matchedCount) return errorResponse(res,'Notification unavailable',404)
+      return successResponse(res,'Inbox updated',{count:result.modifiedCount})
+    }
+    const field = action === 'read' || action === 'readAll' ? 'readBy' : 'announcedTo'
+    const result = await Notification.updateMany(query,{$addToSet:{[field]:req.mobile}},{timestamps:false})
+    if (action === 'read' && !result.matchedCount) return errorResponse(res,'Notification unavailable',404)
+    return successResponse(res,'Inbox updated',{count:result.modifiedCount})
+  } catch {
+    return errorResponse(res,'Could not update inbox',500)
+  }
+}
+
 export const getNotifications = async (req, res) => {
   try {
     const { search = '', type = 'All', audience = 'All', status = 'All', page = 1, limit = 50 } = req.query
@@ -59,6 +111,10 @@ export const getNotifications = async (req, res) => {
     if (audience !== 'All') query.targetAudience = audience
     if (status !== 'All') query.status = status
 
+    if (req.mobile) {
+      delete query.targetAudience
+      Object.assign(query,inboxFilter(req))
+    }
     if (search.trim()) {
       const q = search.trim()
       query.$or = [
@@ -70,7 +126,8 @@ export const getNotifications = async (req, res) => {
 
     const total = await Notification.countDocuments(query)
     const items = await Notification.find(query)
-      .sort({ createdAt: -1 })
+      .select(req.mobile ? '+readBy' : '')
+      .sort({ createdAt: -1, _id: -1 })
       .skip((Number(page) - 1) * Number(limit))
       .limit(Number(limit))
 
@@ -89,7 +146,8 @@ export const getNotifications = async (req, res) => {
         scheduledDate: n.scheduledDate || '',
         scheduledTime: n.scheduledTime || '',
         recipientCount: n.recipientCount || 1,
-        isRead: n.isRead,
+        targetScreen: n.targetScreen,
+        isRead: req.mobile ? Boolean(n.readBy?.includes(req.mobile)) : n.isRead,
         createdDate: isNaN(d.getTime())
           ? 'Today'
           : d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
@@ -111,6 +169,14 @@ export const getNotifications = async (req, res) => {
 }
 
 // 3. Create / Broadcast Notification
+async function broadcastTokens(audience) {
+  const query = {verified:true}
+  if (audience === 'Customers') query.role = 'customer'
+  else if (audience === 'Owners') query.role = 'owner'
+  else if (audience !== 'All Users') return []
+  return DeviceToken.distinct('token',query)
+}
+
 export const createNotification = async (req, res) => {
   try {
     const { title, message, type = 'Push', audience = 'All Users', isScheduled = false, scheduledDate = '', scheduledTime = '' } = req.body
@@ -119,57 +185,25 @@ export const createNotification = async (req, res) => {
       return errorResponse(res, 'Title and message are required', 400)
     }
 
-    // Collect targeted device tokens from DeviceToken, Customers and Owners
-    let targetTokens = []
-    if (type === 'Push' && !isScheduled) {
-      if (audience === 'All Users' || audience === 'Customers') {
-        const customers = await Customer.find({ 'fcmTokens.0': { $exists: true } }, 'fcmTokens')
-        customers.forEach((c) => {
-          if (c.fcmTokens?.length) targetTokens.push(...c.fcmTokens)
-        })
-      }
-      if (audience === 'All Users' || audience === 'Owners') {
-        const owners = await Owner.find({ 'fcmTokens.0': { $exists: true } }, 'fcmTokens')
-        owners.forEach((o) => {
-          if (o.fcmTokens?.length) targetTokens.push(...o.fcmTokens)
-        })
-      }
-      
-      // Also fetch from standalone DeviceToken collection
-      const deviceQuery = {}
-      if (audience === 'Customers') deviceQuery.role = { $in: ['customer', 'all'] }
-      else if (audience === 'Owners') deviceQuery.role = { $in: ['owner', 'all'] }
-      const deviceTokens = await DeviceToken.find(deviceQuery, 'token')
-      deviceTokens.forEach((d) => {
-        if (d.token) targetTokens.push(d.token)
-      })
-
-      // Deduplicate
-      targetTokens = [...new Set(targetTokens.filter((t) => typeof t === 'string' && t.trim().length > 10))]
-
-      if (targetTokens.length > 0) {
-        await sendPushNotification({
-          tokens: targetTokens,
-          title: title.trim(),
-          body: message.trim(),
-          data: { type: 'BROADCAST', audience },
-        })
-      }
-    }
-
+    const targetTokens = type === 'Push' && !isScheduled ? await broadcastTokens(audience) : []
     const item = await Notification.create({
       title: title.trim(),
       message: message.trim(),
       type,
+      broadcast:true,
       targetAudience: audience,
       status: isScheduled ? 'Scheduled' : 'Delivered',
       isScheduled: Boolean(isScheduled),
       scheduledDate,
       scheduledTime,
-      recipientCount: targetTokens.length || (audience === 'All Users' ? 1620 : audience === 'Owners' ? 380 : 1240),
+      recipientCount: targetTokens.length,
       isRead: false,
     })
 
+    if (targetTokens.length) await sendPushNotification({
+      tokens:targetTokens,title:item.title,body:item.message,
+      data:{type:'BROADCAST',audience,notificationId:String(item._id)},
+    })
     return successResponse(res, 'Notification broadcasted successfully', item, 201)
   } catch (err) {
     return errorResponse(res, 'Failed to create notification', 500, err.message)
@@ -183,33 +217,19 @@ export const resendNotification = async (req, res) => {
     const item = await Notification.findById(id)
     if (!item) return errorResponse(res, 'Notification not found', 404)
 
+    if (!item.broadcast) return errorResponse(res,'Only broadcasts can be resent.',400)
     item.status = 'Delivered'
     item.isScheduled = false
     await item.save()
 
-    // Resend via FCM
-    let targetTokens = []
     if (item.type === 'Push') {
-      if (item.targetAudience === 'All Users' || item.targetAudience === 'Customers') {
-        const customers = await Customer.find({ 'fcmTokens.0': { $exists: true } }, 'fcmTokens')
-        customers.forEach((c) => targetTokens.push(...(c.fcmTokens || [])))
-      }
-      // Also fetch from standalone DeviceToken collection
-      const deviceQuery = {}
-      if (item.targetAudience === 'Customers') deviceQuery.role = { $in: ['customer', 'all'] }
-      else if (item.targetAudience === 'Owners') deviceQuery.role = { $in: ['owner', 'all'] }
-      const deviceTokens = await DeviceToken.find(deviceQuery, 'token')
-      deviceTokens.forEach((d) => {
-        if (d.token) targetTokens.push(d.token)
-      })
-
-      targetTokens = [...new Set(targetTokens.filter((t) => typeof t === 'string' && t.trim().length > 10))]
+      const targetTokens = await broadcastTokens(item.targetAudience)
       if (targetTokens.length > 0) {
         await sendPushNotification({
           tokens: targetTokens,
           title: item.title,
           body: item.message,
-          data: { type: 'BROADCAST', audience: item.targetAudience },
+          data: { type: 'BROADCAST', audience: item.targetAudience, notificationId:String(item._id) },
         })
       }
     }
@@ -258,58 +278,12 @@ export const registerToken = async (req, res) => {
       return errorResponse(res, 'FCM token is required', 400)
     }
 
-    const cleanPhone = phone ? phone.replace('+91', '').replace(/\s+/g, '').trim() : null
-
-    // 1. Always upsert in DeviceToken collection so device can receive push even if not logged in
-    await DeviceToken.findOneAndUpdate(
-      { token: deviceToken },
-      {
-        token: deviceToken,
-        role: role || 'all',
-        phone: cleanPhone || '',
-        lastActive: new Date(),
-      },
-      { upsert: true, new: true }
-    )
-
-    let updated = false
-
-    // 2. If phone is provided, match customer/owner by phone
-    if (cleanPhone) {
-      if (role === 'customer' || role === 'all') {
-        const cust = await Customer.findOneAndUpdate(
-          { phone: cleanPhone },
-          { $addToSet: { fcmTokens: deviceToken } },
-          { new: true }
-        )
-        if (cust) updated = true
-      }
-      if (role === 'owner' || role === 'all') {
-        const own = await Owner.findOneAndUpdate(
-          { phone: cleanPhone },
-          { $addToSet: { fcmTokens: deviceToken } },
-          { new: true }
-        )
-        if (own) updated = true
-      }
+    if(req.body.unregister===true){
+      await DeviceToken.deleteOne({token:deviceToken,phone:req.mobile})
+    } else {
+      await DeviceToken.findOneAndUpdate({token:deviceToken},{phone:req.mobile,verified:true,role:activeRole(req),lastActive:new Date()},{upsert:true})
     }
-
-    // 3. Also if JWT authenticated user exists on req.user
-    if (req.user?.id) {
-      if (role === 'owner' || req.user.role === 'owner') {
-        await Owner.findByIdAndUpdate(req.user.id, { $addToSet: { fcmTokens: deviceToken } })
-        updated = true
-      } else if (role === 'customer' || req.user.role === 'customer') {
-        await Customer.findByIdAndUpdate(req.user.id, { $addToSet: { fcmTokens: deviceToken } })
-        updated = true
-      }
-    }
-
-    return successResponse(res, 'FCM token registered successfully', {
-      token: deviceToken,
-      registered: true,
-      userMatched: updated,
-    })
+    return successResponse(res,'Device preferences saved.',{})
   } catch (err) {
     return errorResponse(res, 'Failed to register token', 500, err.message)
   }
@@ -343,7 +317,7 @@ export const testPushNotification = async (req, res) => {
       })
     }
 
-    const testTitle = '🔔 MachineWala Test Notification'
+    const testTitle = '🔔 Machine Wallah Test Notification'
     const testBody = `FCM Push test successful! Sent at ${new Date().toLocaleTimeString('en-US')}`
 
     const sendResult = await sendPushNotification({

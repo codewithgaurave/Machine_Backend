@@ -1,5 +1,7 @@
+import { appOnly, signedIn, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
+  updateInbox,
   getNotificationStats,
   getNotifications,
   createNotification,
@@ -13,14 +15,15 @@ import {
 
 const router = express.Router()
 
-router.get('/stats', getNotificationStats)
-router.get('/', getNotifications)
-router.post('/register-token', registerToken)
-router.post('/test-push', testPushNotification)
-router.post('/', createNotification)
-router.patch('/:id/resend', resendNotification)
-router.patch('/:id/status', updateNotificationStatus)
-router.delete('/:id', deleteNotification)
-router.post('/bulk-delete', bulkDelete)
+router.post('/inbox', appOnly, updateInbox)
+router.get('/stats', protect, getNotificationStats)
+router.get('/', signedIn, getNotifications)
+router.post('/register-token', appOnly, registerToken)
+router.post('/test-push', protect, testPushNotification)
+router.post('/', protect, createNotification)
+router.patch('/:id/resend', protect, resendNotification)
+router.patch('/:id/status', protect, updateNotificationStatus)
+router.delete('/:id', protect, deleteNotification)
+router.post('/bulk-delete', protect, bulkDelete)
 
 export default router

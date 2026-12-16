@@ -1,14 +1,14 @@
+import {mobile,isOwnListing} from '../middlewares/authMiddleware.js'
 import { Enquiry } from '../models/Enquiry.js'
 import { Owner } from '../models/Owner.js'
-import { Customer } from '../models/Customer.js'
+
 import { Listing } from '../models/Listing.js'
 import { DeviceToken } from '../models/DeviceToken.js'
 import { Notification } from '../models/Notification.js'
 import { sendPushNotification } from '../utils/fcmService.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
-const normalizePhone = (phone = '') =>
-  phone.toString().replace(/^\+?91/, '').replace(/\s+/g, '').trim()
+const normalizePhone = mobile
 
 /**
  * Dispatch both an in-app Notification record and FCM Push Notification to Seller device(s)
@@ -23,7 +23,9 @@ const dispatchSellerEnquiryNotification = async ({
 }) => {
   try {
     // 1. Save in-app notification record so Seller sees it in Notifications bell screen
-    await Notification.create({
+    const notice = await Notification.create({
+      targetScreen: "owner_enquiries",
+      recipientPhones: [normalizePhone(sellerPhone)],
       title,
       message: body,
       type: 'Push',
@@ -38,39 +40,10 @@ const dispatchSellerEnquiryNotification = async ({
 
     const tokenSet = new Set()
 
-    // 2. Collect FCM tokens from Owner document
-    if (sellerId || last10) {
-      const ownerOr = []
-      if (sellerId) ownerOr.push({ _id: sellerId })
-      if (cleanPhone) ownerOr.push({ phone: cleanPhone })
-      if (last10) ownerOr.push({ phone: new RegExp(last10 + '$', 'i') })
-
-      const owner = await Owner.findOne({ $or: ownerOr }, 'fcmTokens name phone').lean()
-      if (owner && Array.isArray(owner.fcmTokens)) {
-        owner.fcmTokens.forEach((t) => {
-          if (typeof t === 'string' && t.trim().length > 10) tokenSet.add(t.trim())
-        })
-      }
-    }
-
-    // 3. Also check DeviceToken collection by seller phone as fallback
     if (last10) {
-      const deviceDocs = await DeviceToken.find(
-        {
-          $or: [
-            ...(cleanPhone ? [{ phone: cleanPhone }] : []),
-            { phone: new RegExp(last10 + '$', 'i') },
-          ],
-        },
-        'token'
-      ).lean()
-      deviceDocs.forEach((d) => {
-        if (typeof d.token === 'string' && d.token.trim().length > 10) {
-          tokenSet.add(d.token.trim())
-        }
-      })
+      const devices = await DeviceToken.find({verified:true,phone:last10,role:'owner'},'token').lean()
+      devices.forEach(d=>tokenSet.add(d.token))
     }
-
     const tokens = Array.from(tokenSet)
     if (tokens.length > 0) {
       await sendPushNotification({
@@ -79,7 +52,7 @@ const dispatchSellerEnquiryNotification = async ({
         body,
         imageUrl,
         data: {
-          ...data,
+          ...data, notificationId:String(notice?._id || ''), audience:'Owners',
           title,
           body,
           message: body,
@@ -223,7 +196,7 @@ export const createEnquiry = async (req, res) => {
   try {
     const {
       name,
-      phone,
+      phone: submittedPhone,
       email,
       machine,
       enquiryType,
@@ -249,16 +222,20 @@ export const createEnquiry = async (req, res) => {
       listingId,
     } = req.body
 
+    const phone = req.mobile || submittedPhone
     if (!name || !phone || !machine) {
       return errorResponse(res, 'Name, phone and machine name are required', 400)
     }
 
-    let finalSellerPhone = (sellerPhone || '').trim()
+    let finalSellerPhone = String(sellerPhone || '').trim()
     let finalSellerName = (sellerName || '').trim()
     let finalListingId = listingId || null
 
     // If sellerPhone was not provided, automatically look up the machine in Listings
-    if (!finalSellerPhone || !finalListingId) {
+    const listingType = (!enquiryType || enquiryType === 'Buy') ? 'Sale' : enquiryType === 'Rent' ? 'Rent' : null
+    if (req.mobile && listingType && !finalListingId)
+      return errorResponse(res,'Select a listing before submitting your enquiry.',400)
+    if (!req.mobile && (!finalSellerPhone || !finalListingId)) {
       const matchedListing = await Listing.findOne({
         $or: [
           ...(finalListingId ? [{ _id: finalListingId }] : []),
@@ -273,6 +250,17 @@ export const createEnquiry = async (req, res) => {
       }
     }
 
+    if(req.mobile && finalListingId){
+      if (typeof finalListingId !== 'string' || !/^[a-f0-9]{24}$/i.test(finalListingId))
+        return errorResponse(res,'Invalid listing.',400)
+      const item = await Listing.findById(finalListingId).lean()
+      if (!item || item.availability === 'Sold' || item.status !== 'Active' || item.approvalStatus !== 'Approved' || (listingType && item.type !== listingType))
+        return errorResponse(res,'Listing unavailable.',404)
+      if (isOwnListing(req,item)) return errorResponse(res,'You cannot place an order on your own listing.',403)
+      finalSellerPhone = item.ownerPhone || item.contactPhone
+      finalSellerName = item.ownerName || ''
+    }
+    if(req.mobile && mobile(finalSellerPhone)===req.mobile) return errorResponse(res,'You cannot enquire on your own listing.',403)
     const enquiry = await Enquiry.create({
       name,
       customerName: name,
@@ -334,7 +322,9 @@ export const createEnquiry = async (req, res) => {
       })
     }
 
-    return successResponse(res, 'Enquiry created successfully', enquiry, 201)
+    const response = req.mobile ? enquiry.toObject() : enquiry
+    if (req.mobile) delete response.sellerPhone
+    return successResponse(res, 'Enquiry created successfully', response, 201)
   } catch (error) {
     return errorResponse(res, error.message, 500)
   }
@@ -369,20 +359,19 @@ export const updateEnquiryStatus = async (req, res) => {
     try {
       const customerPhone = enquiry.customerPhone || enquiry.phone
       if (customerPhone) {
-        const cleanPhone = customerPhone.replace('+91', '').replace(/\s/g, '').trim()
-        const customer = await Customer.findOne({ phone: new RegExp(cleanPhone.slice(-10) + '$', 'i') })
-        if (customer && customer.fcmTokens?.length > 0) {
-          await sendPushNotification({
-            tokens: customer.fcmTokens,
-            title: `📋 Enquiry Update: ${enquiry.machine}`,
-            body: `Aapki enquiry (${enquiry.enquiryId || enquiry.machine}) ka status ab "${status}" mark kar diya gaya hai.`,
-            data: {
-              type: 'ENQUIRY_STATUS_UPDATE',
-              enquiryId: enquiry._id.toString(),
-              status,
-            },
-          })
-        }
+        const phone = normalizePhone(customerPhone)
+        const title = 'Enquiry Update: ' + enquiry.machine
+        const message = 'Your enquiry ' + (enquiry.enquiryId || enquiry.machine) + ' is now ' + status
+        const notice = await Notification.create({
+          recipientPhones:[phone],targetScreen:'customer_requests',
+          title,message,targetAudience:'Customers',status:'Delivered',
+        })
+        const tokens = await DeviceToken.distinct('token',{phone,verified:true,role:'customer'})
+        if (tokens.length) await sendPushNotification({
+          tokens,title,body:message,
+          data:{type:'ENQUIRY_STATUS_UPDATE',targetScreen:'customer_requests',
+            notificationId:String(notice._id),audience:'Customers'},
+        })
       }
     } catch (pushErr) {
       console.warn('⚠️ [FCM] Status update push notification failed:', pushErr.message)
@@ -470,6 +459,8 @@ export const assignToSeller = async (req, res) => {
       return errorResponse(res, 'Enquiry not found', 404)
     }
 
+    if (mobile(enquiry.customerPhone || enquiry.phone) === mobile(sellerPhone))
+      return errorResponse(res,'Cannot assign an enquiry to its creator.',409)
     const cleanSellerPhone = sellerPhone.replace('+91', '').replace(/\s/g, '').trim()
     const finalSellerName = sellerName || 'Partner Seller'
     const finalSellerCompany = sellerCompany || ''
@@ -529,6 +520,9 @@ export const bulkAssignToSeller = async (req, res) => {
     const finalSellerCompany = sellerCompany || ''
     const assignedBy = req.user?.name || 'Admin'
 
+    const leads = await Enquiry.find({_id:{$in:ids}}).select('customerPhone phone').lean()
+    if (leads.some(lead => mobile(lead.customerPhone || lead.phone) === mobile(sellerPhone)))
+      return errorResponse(res,'Cannot assign an enquiry to its creator.',409)
     const result = await Enquiry.updateMany(
       { _id: { $in: ids } },
       {

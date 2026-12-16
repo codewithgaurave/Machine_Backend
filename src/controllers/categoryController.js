@@ -3,11 +3,14 @@ import { Listing } from '../models/Listing.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
 // Shared exact category matcher (handles direct category, Transport vehicleType, and Material materialCategory)
-const buildExactCategoryQuery = (categoryName) => {
+const buildExactCategoryQuery = ({name: categoryName, categoryType}) => {
   const cleanName = (categoryName || '').trim()
   const escapedName = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const catNameRegex = new RegExp(`^${escapedName}$`, 'i')
   return {
+    type: {sell:'Sale',rent:'Rent',transport:'Transport',material:'MaterialSupply'}[categoryType || 'rent'],
+    approvalStatus: 'Approved',
+    status: 'Active',
     $or: [
       { category: catNameRegex },
       { category: cleanName },
@@ -41,6 +44,8 @@ export const getCategories = async (req, res) => {
     if (status && status !== 'All') {
       query.status = status
     }
+
+    if (!req.user || req.mobile) query.status = 'Active'
 
     // Category Type filter (rent, sell, transport, material)
     if (categoryType && categoryType !== 'All') {
@@ -80,7 +85,8 @@ export const getCategories = async (req, res) => {
     // Attach dynamic live count of listings per category (exact match with /listings?category=...&exactCategory=true)
     const categoriesWithLiveCounts = await Promise.all(
       categories.map(async (cat) => {
-        const liveListingCount = await Listing.countDocuments(buildExactCategoryQuery(cat.name))
+        const criteria = buildExactCategoryQuery(cat)
+        const liveListingCount = cat.categoryType === 'transport_load' ? 0 : await Listing.countDocuments(criteria)
         return {
           ...cat,
           machinesCount: liveListingCount,
@@ -116,11 +122,11 @@ export const getCategories = async (req, res) => {
 export const getCategoryById = async (req, res) => {
   try {
     const category = await Category.findById(req.params.id).lean()
-    if (!category) {
+    if (!category || ((!req.user || req.mobile) && category.status !== 'Active')) {
       return errorResponse(res, 'Category not found', 404)
     }
 
-    const liveListingCount = await Listing.countDocuments(buildExactCategoryQuery(category.name))
+    const liveListingCount = category.categoryType === 'transport_load' ? 0 : await Listing.countDocuments(buildExactCategoryQuery(category))
 
     const categoryWithLiveCount = {
       ...category,
@@ -138,28 +144,26 @@ export const createCategory = async (req, res) => {
   try {
     const { name, description, image, icon, subcategories, machinesCount, categoryType, status } = req.body
 
-    if (!name || !name.trim()) {
+    if (typeof name !== 'string' || !name.trim()) {
       return errorResponse(res, 'Category name is required', 400)
     }
 
-    const existing = await Category.findOne({ name: name.trim() })
-    if (existing) {
-      return errorResponse(res, 'A category with this name already exists', 400)
+    if ((categoryType || 'rent').toLowerCase() === 'material' && /^(all|other)$/i.test(name.trim())) {
+      return errorResponse(res, 'All and Other are reserved material options.', 400)
     }
-
     const slug = name
       .toLowerCase()
       .trim()
-      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
       .replace(/(^-|-$)+/g, '')
 
     const category = await Category.create({
       name: name.trim(),
+      ...(categoryType === 'transport_load' && {loadSource: req.body.loadSource, loadItems: req.body.loadItems, loadImages: req.body.loadImages}),
+      capacity: categoryType === 'transport' ? req.body.capacity : '',
       slug,
       description: (description || '').trim(),
-      image:
-        image ||
-        'https://images.unsplash.com/photo-1541888946425-d0fbb186c5f8?w=200&auto=format&fit=crop&q=80',
+      image: image || '',
       icon: icon || 'Truck',
       subcategories: parseInt(subcategories, 10) || 1,
       machinesCount: parseInt(machinesCount, 10) || 0,
@@ -169,6 +173,9 @@ export const createCategory = async (req, res) => {
 
     return successResponse(res, 'Category created successfully', category, 201)
   } catch (error) {
+    if (error.code === 11000) {
+      return errorResponse(res, 'This category name already exists in the selected section.', 400)
+    }
     return errorResponse(res, error.message, 500)
   }
 }
@@ -184,18 +191,19 @@ export const updateCategory = async (req, res) => {
       return errorResponse(res, 'Category not found', 404)
     }
 
+    if (updateData.name !== undefined && (typeof updateData.name !== 'string' || !updateData.name.trim())) {
+      return errorResponse(res, 'Category name is required', 400)
+    }
+    if ((updateData.categoryType ?? category.categoryType).toLowerCase() === 'material' &&
+        /^(all|other)$/i.test((updateData.name ?? category.name).trim())) {
+      return errorResponse(res, 'All and Other are reserved material options.', 400)
+    }
+    delete updateData.slug
     if (updateData.name && updateData.name.trim() !== category.name) {
-      const conflict = await Category.findOne({
-        name: updateData.name.trim(),
-        _id: { $ne: id },
-      })
-      if (conflict) {
-        return errorResponse(res, 'Another category with this name already exists', 400)
-      }
       updateData.slug = updateData.name
         .toLowerCase()
         .trim()
-        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
         .replace(/(^-|-$)+/g, '')
     }
 
@@ -218,6 +226,9 @@ export const updateCategory = async (req, res) => {
 
     return successResponse(res, 'Category updated successfully', updated)
   } catch (error) {
+    if (error.code === 11000) {
+      return errorResponse(res, 'This category name already exists in the selected section.', 400)
+    }
     return errorResponse(res, error.message, 500)
   }
 }

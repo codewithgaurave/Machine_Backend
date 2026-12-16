@@ -1,3 +1,4 @@
+import {mobile} from '../middlewares/authMiddleware.js'
 import { SupportTicket } from '../models/SupportTicket.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 import { emitSupportMessage } from '../socket.js'
@@ -38,7 +39,7 @@ export const getSupportTickets = async (req, res) => {
       limit = 10,
     } = req.query
 
-    const query = {}
+    const query = req.mobile ? {userPhone:req.mobile} : {}
 
     if (status !== 'All') {
       query.status = status
@@ -138,7 +139,7 @@ export const createSupportTicket = async (req, res) => {
       ticketId,
       userName: userName.trim(),
       userEmail: userEmail.trim(),
-      userPhone: userPhone.trim(),
+      userPhone: req.mobile || userPhone.trim(),
       userRole,
       subject: subject.trim(),
       description: description.trim(),
@@ -231,6 +232,12 @@ export const reassignTicket = async (req, res) => {
 export const addTicketMessage = async (req, res) => {
   try {
     const { id } = req.params
+    if(req.mobile){
+      req.body.isStaff=false
+      req.body.sender='User'
+      const ticket=await SupportTicket.findById(req.params.id)
+      if(!ticket || mobile(ticket.userPhone)!==req.mobile) return errorResponse(res,'Ticket unavailable.',403)
+    }
     const { text, sender = 'Support Admin', isStaff = true } = req.body
 
     if (!text || !text.trim()) {

@@ -1,3 +1,4 @@
+import { appOnly, signedIn, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
   getEnquiries,
@@ -13,16 +14,15 @@ import {
   bulkUpdateEnquiryStatus,
   bulkDeleteEnquiries,
 } from '../controllers/enquiryController.js'
-import { protect } from '../middlewares/authMiddleware.js'
 import { Enquiry } from '../models/Enquiry.js'
 
 const router = express.Router()
 
 // Public / App Endpoints (Get Enquiries for App & Submit Enquiry)
-router.route('/').get(getEnquiries).post(createEnquiry)
+router.route('/').get(signedIn, getEnquiries).post(signedIn, createEnquiry)
 
 // Customer App: Get My Enquiries by Phone (Strict User Data Isolation)
-router.get('/by-phone', async (req, res) => {
+router.get('/by-phone', appOnly, async (req, res) => {
   try {
     const { phone, type } = req.query
 
@@ -57,7 +57,7 @@ router.get('/by-phone', async (req, res) => {
       }
     }
 
-    const enquiries = await Enquiry.find(query).sort({ createdAt: -1 })
+    const enquiries = await Enquiry.find(query).select('-sellerPhone -assignedSellerPhone').sort({ createdAt: -1 })
 
     return res.status(200).json({
       success: true,

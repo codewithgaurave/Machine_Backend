@@ -107,7 +107,7 @@ export const seedCategories = async () => {
 
     for (const cat of defaultCategories) {
       await Category.findOneAndUpdate(
-        { slug: cat.slug },
+        { slug: cat.slug, categoryType: cat.categoryType || 'rent' },
         { $set: cat },
         { upsert: true, new: true, runValidators: true }
       )

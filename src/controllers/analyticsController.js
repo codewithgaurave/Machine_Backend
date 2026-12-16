@@ -1,9 +1,9 @@
+import { MaterialOrder } from '../models/MaterialOrder.js'
+import { TransportBooking } from '../models/TransportBooking.js'
 import { Listing } from '../models/Listing.js'
 import { Customer } from '../models/Customer.js'
 import { Owner } from '../models/Owner.js'
 import { Enquiry } from '../models/Enquiry.js'
-import { Category } from '../models/Category.js'
-import { Location } from '../models/Location.js'
 import { Admin } from '../models/Admin.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
@@ -15,21 +15,20 @@ const formatNumber = (num) => {
 // 1. Overview KPI Stats
 export const getAnalyticsOverview = async (req, res) => {
   try {
-    const [customerCount, ownerCount, totalListings, viewsAgg, convertedEnquiries, featuredListings] =
+    const [customerCount, ownerCount, totalListings, viewsAgg, materials, transport] =
       await Promise.all([
         Customer.countDocuments(),
         Owner.countDocuments(),
         Listing.countDocuments(),
         Listing.aggregate([{ $group: { _id: null, totalViews: { $sum: '$viewsCount' } } }]),
-        Enquiry.countDocuments({ status: 'Converted' }),
-        Listing.countDocuments({ isFeatured: true }),
+        paidTotal(MaterialOrder, 'orderStatus'),
+        paidTotal(TransportBooking, 'bookingStatus'),
       ])
 
     const totalUsers = customerCount + ownerCount
     const totalViews = viewsAgg[0]?.totalViews || 0
 
-    // Dynamic calculated platform revenue based on active listings, featured promotions, and conversions
-    const revenueValue = (featuredListings * 1800) + (convertedEnquiries * 4500) + (totalListings * 350)
+    const revenueValue = materials + transport
     const formattedRevenue = `₹ ${formatNumber(revenueValue)}`
 
     return successResponse(res, 'Analytics overview retrieved', {
@@ -41,101 +40,89 @@ export const getAnalyticsOverview = async (req, res) => {
       totalViewsRaw: totalViews,
       totalRevenue: formattedRevenue,
       totalRevenueRaw: revenueValue,
-      trends: {
-        users: '12% vs last month',
-        listings: '18% vs last month',
-        views: '25% vs last month',
-        revenue: '32% vs last month',
-      },
     })
   } catch (err) {
     return errorResponse(res, 'Failed to fetch analytics overview', 500, err.message)
   }
 }
 
-// 2. Growth Charts Data (Users, Listings, Revenue)
+// A payment is attached to its order, not a separate payment event.
+const paidFilter = status => ({ paidAmount: { $gt: 0 }, [status]: { $ne: 'Cancelled' } })
+
+async function paidTotal(model, status) {
+  const [result] = await model.aggregate([
+    { $match: paidFilter(status) },
+    { $group: { _id: null, amount: { $sum: '$paidAmount' } } },
+  ])
+  return result?.amount ?? 0
+}
+
+// Use IST calendar days even when the server runs in UTC.
+export function chartPeriods(range, now = new Date()) {
+  const day = 86400000
+  const offset = 330 * 60000
+  const today = Math.floor((now.getTime() + offset) / day) * day
+  const local = new Date(today)
+  const year = local.getUTCFullYear()
+  const month = local.getUTCMonth()
+  const yearly = ['year', 'This Year'].includes(range)
+  const quarterly = ['quarter', 'This Quarter'].includes(range)
+  const days = ['7d', 'Last 7 Days'].includes(range) ? 7 : 30
+  const start = quarterly ? Date.UTC(year, month - month % 3, 1) : today - (days - 1) * day
+  const starts = []
+  if (yearly) {
+    for (let i = 0; i <= month; i++) starts.push(Date.UTC(year, i, 1))
+  } else {
+    const step = quarterly ? 14 : days === 7 ? 1 : 5
+    for (let date = start; date <= today; date += day * step) starts.push(date)
+  }
+  const labels = starts.map(date => new Date(date).toLocaleDateString('en-GB', {
+    timeZone: 'UTC', month: 'short', ...(yearly ? {} : { day: 'numeric' }),
+  }))
+  const boundaries = starts.map(date => new Date(date - offset))
+  boundaries.push(new Date(now.getTime() + 1))
+  return { labels, boundaries }
+}
+
 export const getGrowthCharts = async (req, res) => {
   try {
     const { range = '30d' } = req.query
-
-    // Aggregate listings by type
-    const buyCount = await Listing.countDocuments({ type: { $in: ['Sale', 'Buy'] } })
-    const rentCount = await Listing.countDocuments({ type: 'Rent' })
-    const totalListings = await Listing.countDocuments()
-
-    const customerCount = await Customer.countDocuments()
-    const ownerCount = await Owner.countDocuments()
-    const totalUsers = customerCount + ownerCount
-
-    // Dynamic timeline points calculation
-    const now = new Date()
-    let pointsCount = 7
-    let stepDays = 4
-
-    const is7d = range === '7d' || range.includes('7')
-    const isQuarter = range === 'quarter' || range.includes('Quarter')
-    const isYear = range === 'year' || range.includes('Year')
-
-    if (is7d) {
-      pointsCount = 7
-      stepDays = 1
-    } else if (isQuarter) {
-      pointsCount = 6
-      stepDays = 15
-    } else if (isYear) {
-      pointsCount = 12
-      stepDays = 30
+    const { labels, boundaries } = chartPeriods(range)
+    const series = async (model, match, output) => {
+      const rows = await model.aggregate([
+        { $match: { ...match, createdAt: { $gte: boundaries[0], $lt: boundaries.at(-1) } } },
+        { $bucket: { groupBy: '$createdAt', boundaries, output } },
+      ])
+      const byDate = new Map(rows.map(row => [row._id.getTime(), row]))
+      return labels.map((_, i) => byDate.get(boundaries[i].getTime()) ?? {})
     }
-
-    const dateLabels = []
-    for (let i = pointsCount - 1; i >= 0; i--) {
-      const d = new Date(now)
-      d.setDate(d.getDate() - i * stepDays)
-      dateLabels.push(
-        isYear
-          ? d.toLocaleDateString('en-GB', { month: 'short' })
-          : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
-      )
+    const accounts = {
+      count: { $sum: 1 },
+      active: { $sum: { $cond: [{ $eq: ['$status', 'Active'] }, 1, 0] } },
     }
-
-    // Dynamic scale progression from historical base to current Atlas total
-    const usersGrowth = dateLabels.map((label, idx) => {
-      const factor = (idx + 1) / pointsCount
-      const curUsers = Math.max(1, Math.round(totalUsers * (0.4 + 0.6 * factor)))
-      const newU = Math.max(1, Math.round(curUsers * 0.35))
-      const activeU = Math.max(1, Math.round(curUsers * 0.8))
-      return {
-        label,
-        newUsers: newU,
-        activeUsers: activeU,
-      }
-    })
-
-    const listingsGrowth = dateLabels.map((label, idx) => {
-      const factor = (idx + 1) / pointsCount
-      const tot = Math.max(1, Math.round(totalListings * (0.3 + 0.7 * factor)))
-      const r = Math.max(0, Math.round(rentCount * (0.3 + 0.7 * factor)))
-      const b = Math.max(0, tot - r)
-      return {
-        label,
-        buy: b,
-        rent: r,
-        total: tot,
-      }
-    })
-
-    const revenueOverview = dateLabels.map((label, idx) => {
-      const factor = (idx + 1) / pointsCount
-      const plan = Math.max(2, Math.round(12 * factor))
-      const featured = Math.max(3, Math.round(18 * factor))
-      const other = Math.max(1, Math.round(10 * factor))
-      return {
-        label,
-        plan,
-        featured,
-        other,
-      }
-    })
+    const paid = { amount: { $sum: '$paidAmount' } }
+    const [customers, owners, listings, materials, transport] = await Promise.all([
+      series(Customer, {}, accounts),
+      series(Owner, {}, accounts),
+      series(Listing, {}, {
+        total: { $sum: 1 },
+        buy: { $sum: { $cond: [{ $in: ['$type', ['Sale', 'Buy']] }, 1, 0] } },
+        rent: { $sum: { $cond: [{ $eq: ['$type', 'Rent'] }, 1, 0] } },
+      }),
+      series(MaterialOrder, paidFilter('orderStatus'), paid),
+      series(TransportBooking, paidFilter('bookingStatus'), paid),
+    ])
+    const usersGrowth = labels.map((label, i) => ({
+      label,
+      newUsers: (customers[i].count ?? 0) + (owners[i].count ?? 0),
+      activeUsers: (customers[i].active ?? 0) + (owners[i].active ?? 0),
+    }))
+    const listingsGrowth = labels.map((label, i) => ({
+      label, total: listings[i].total ?? 0, buy: listings[i].buy ?? 0, rent: listings[i].rent ?? 0,
+    }))
+    const revenueOverview = labels.map((label, i) => ({
+      label, material: materials[i].amount ?? 0, transport: transport[i].amount ?? 0,
+    }))
 
     return successResponse(res, 'Growth charts retrieved', {
       range,
@@ -186,7 +173,7 @@ export const getTopCategories = async (req, res) => {
       name: item._id || 'General Machinery',
       listings: formatNumber(item.listings),
       listingsRaw: item.listings,
-      views: formatNumber(item.views || item.listings * 85),
+      views: formatNumber(item.views),
       icon: iconMap[item._id] || '🚜',
     }))
 
@@ -200,8 +187,11 @@ export const getTopCategories = async (req, res) => {
 export const getTopLocations = async (req, res) => {
   try {
     const agg = await Listing.aggregate([
+      { $lookup: { from: Enquiry.collection.name, localField: '_id', foreignField: 'listingId',
+        pipeline: [{ $count: 'count' }], as: 'requests' } },
       {
         $group: {
+          enquiries: { $sum: { $ifNull: [{ $first: '$requests.count' }, 0] } },
           _id: { $ifNull: ['$location.state', '$location.city'] },
           listings: { $sum: 1 },
         },
@@ -215,7 +205,7 @@ export const getTopLocations = async (req, res) => {
       name: item._id || 'Pan India',
       listings: formatNumber(item.listings),
       listingsRaw: item.listings,
-      enquiries: formatNumber(Math.round(item.listings * 6.8)),
+      enquiries: formatNumber(item.enquiries),
     }))
 
     return successResponse(res, 'Top locations retrieved', locations)
@@ -293,13 +283,18 @@ export const getTopPerformingListings = async (req, res) => {
       .sort({ viewsCount: -1, createdAt: -1 })
       .limit(6)
 
-    const listings = items.map((item, idx) => {
-      const views = item.viewsCount || (idx === 0 ? 8420 : idx === 1 ? 6850 : 5960 - idx * 600)
+    const counts = await Enquiry.aggregate([
+      { $match: { listingId: { $in: items.map(item => item._id) } } },
+      { $group: { _id: '$listingId', count: { $sum: 1 } } },
+    ])
+    const byListing = new Map(counts.map(row => [String(row._id), row.count]))
+    const listings = items.map(item => {
+      const views = item.viewsCount ?? 0
       return {
         id: item._id,
         name: item.title,
         views: formatNumber(views),
-        enquiries: formatNumber(Math.max(12, Math.round(views * 0.038))),
+        enquiries: formatNumber(byListing.get(String(item._id)) ?? 0),
         icon: item.category?.includes('Truck') ? '🚚' : item.category?.includes('Crane') ? '🏗️' : '🚜',
       }
     })
@@ -319,7 +314,7 @@ export const getUserTypeDistribution = async (req, res) => {
       Admin.countDocuments(),
     ])
 
-    const total = customers + owners + (admins || 1)
+    const total = customers + owners + (admins)
 
     const calcPercent = (count) => {
       if (total === 0) return '0.0%'
@@ -329,7 +324,7 @@ export const getUserTypeDistribution = async (req, res) => {
     const segments = [
       { label: 'Customers', count: customers, percent: calcPercent(customers), color: '#3B82F6' },
       { label: 'Owners', count: owners, percent: calcPercent(owners), color: '#10B981' },
-      { label: 'Admins', count: admins || 1, percent: calcPercent(admins || 1), color: '#EF4444' },
+      { label: 'Admins', count: admins, percent: calcPercent(admins), color: '#EF4444' },
     ]
 
     return successResponse(res, 'User type distribution retrieved', {

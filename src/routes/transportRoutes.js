@@ -1,5 +1,7 @@
+import { publicListing, appOnly, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
+  getLoadItems,
   createTransportLoad,
   getMyTransportLoads,
   getAvailableVehicles,
@@ -19,25 +21,25 @@ import {
   adminUpdateQuotation,
   adminUpdateBooking,
 } from '../controllers/transportController.js'
-import { protect } from '../middlewares/authMiddleware.js'
 
 const router = express.Router()
 
 // Customer App Transport Routes
-router.post('/loads', createTransportLoad)
-router.get('/loads/my', getMyTransportLoads)
-router.get('/vehicles', getAvailableVehicles)
-router.get('/loads/:loadId/quotations', getLoadQuotations)
-router.get('/quotations/my', getCustomerQuotations)
-router.post('/bookings/confirm', confirmTransportBooking)
-router.get('/bookings/my', getMyBookings)
+router.get('/load-items', getLoadItems)
+router.post('/loads', appOnly, createTransportLoad)
+router.get('/loads/my', appOnly, getMyTransportLoads)
+router.get('/vehicles', publicListing, getAvailableVehicles)
+router.get('/loads/:loadId/quotations', appOnly, getLoadQuotations)
+router.get('/quotations/my', appOnly, getCustomerQuotations)
+router.post('/bookings/confirm', appOnly, confirmTransportBooking)
+router.get('/bookings/my', appOnly, getMyBookings)
 
 // Owner / Transporter App Routes
-router.get('/loads/open', getOpenLoadsForOwner)
-router.post('/vehicles/availability', postVehicleAvailability)
-router.get('/vehicles/my', getMyVehicleAvailabilities)
-router.post('/quotations', sendTransportQuotation)
-router.get('/records/my', getOwnerTransportRecords)
+router.get('/loads/open', appOnly, getOpenLoadsForOwner)
+router.post('/vehicles/availability', appOnly, postVehicleAvailability)
+router.get('/vehicles/my', appOnly, getMyVehicleAvailabilities)
+router.post('/quotations', appOnly, sendTransportQuotation)
+router.get('/records/my', appOnly, getOwnerTransportRecords)
 
 // Admin Panel Transport Division Routes (JWT Protected)
 router.use('/admin', protect)

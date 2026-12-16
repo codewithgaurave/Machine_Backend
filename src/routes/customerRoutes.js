@@ -1,3 +1,4 @@
+import { appOnly, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
   getCustomers,
@@ -11,14 +12,13 @@ import {
   getOrCreateCustomerProfile,
   updateCustomerProfile,
 } from '../controllers/customerController.js'
-import { protect } from '../middlewares/authMiddleware.js'
 
 const router = express.Router()
 
 // Customer App Endpoints (Get Profile / Sync / Update)
-router.get('/profile', getOrCreateCustomerProfile)
-router.post('/profile', updateCustomerProfile)
-router.put('/profile', updateCustomerProfile)
+router.get('/profile', appOnly, getOrCreateCustomerProfile)
+router.post('/profile', appOnly, updateCustomerProfile)
+router.put('/profile', appOnly, updateCustomerProfile)
 
 // All admin customer routes are protected by Admin JWT token
 router.use(protect)

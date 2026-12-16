@@ -1,3 +1,4 @@
+import {protect} from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
   getLocationStats,
@@ -27,6 +28,7 @@ router.get('/cities', getCities)
 router.get('/', getCountries)
 
 // Creation
+router.use(protect)
 router.post('/country', createCountry)
 router.post('/state', createState)
 router.post('/city', createCity)

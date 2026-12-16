@@ -1,3 +1,4 @@
+import { signedIn, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
   getSupportStats,
@@ -11,12 +12,12 @@ import {
 
 const router = express.Router()
 
-router.get('/stats', getSupportStats)
-router.get('/', getSupportTickets)
-router.post('/', createSupportTicket)
-router.patch('/:id/status', updateTicketStatus)
-router.patch('/:id/reassign', reassignTicket)
-router.post('/:id/messages', addTicketMessage)
-router.delete('/:id', deleteSupportTicket)
+router.get('/stats', protect, getSupportStats)
+router.get('/', signedIn, getSupportTickets)
+router.post('/', signedIn, createSupportTicket)
+router.patch('/:id/status', protect, updateTicketStatus)
+router.patch('/:id/reassign', protect, reassignTicket)
+router.post('/:id/messages', signedIn, addTicketMessage)
+router.delete('/:id', protect, deleteSupportTicket)
 
 export default router

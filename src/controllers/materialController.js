@@ -1,5 +1,7 @@
+import { Category } from '../models/Category.js'
+import {MaterialBrand} from '../models/MaterialBrand.js'
+import { mobile, isOwnListing } from '../middlewares/authMiddleware.js'
 import {
-  MATERIAL_CATEGORIES,
   MaterialSupplierListing,
 } from '../models/MaterialSupplierListing.js'
 import { MaterialRequirement } from '../models/MaterialRequirement.js'
@@ -13,8 +15,7 @@ import { Notification } from '../models/Notification.js'
 import { sendPushNotification } from '../utils/fcmService.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
-const normalizePhone = (raw = '') =>
-  raw.toString().replace(/^\+91/, '').replace(/\s+/g, '').replace(/-/g, '').trim()
+const normalizePhone = mobile
 
 const extractCityKeyword = (loc = '') => {
   const firstPart = loc.toString().split(',')[0].split('(')[0].trim().toLowerCase()
@@ -118,13 +119,14 @@ const sendMaterialPush = async ({
   title,
   body,
   data = {},
-  broadcastIfNoTokens = false,
 }) => {
   try {
     const cleanPhones = [...new Set((phones || []).map(normalizePhone).filter(Boolean))]
-    const phoneRegexes = cleanPhones.map((p) => new RegExp(p, 'i'))
+    
 
-    await Notification.create({
+    const notice = await Notification.create({
+      targetScreen:data?.targetScreen,
+      recipientPhones: cleanPhones,
       title,
       message: body,
       type: 'Push',
@@ -134,38 +136,13 @@ const sendMaterialPush = async ({
       isRead: false,
     })
 
+    data = {...data, notificationId:String(notice._id), audience:notice.targetAudience}
     const tokens = new Set()
 
-    if (phoneRegexes.length > 0) {
-      if (role === 'owner') {
-        const owners = await Owner.find({ phone: { $in: phoneRegexes } }, 'fcmTokens').lean()
-        owners.forEach((o) => (o.fcmTokens || []).forEach((t) => t && tokens.add(t)))
-      } else {
-        const customers = await Customer.find({ phone: { $in: phoneRegexes } }, 'fcmTokens fcmToken').lean()
-        customers.forEach((c) => {
-          if (c.fcmToken) tokens.add(c.fcmToken)
-          ;(c.fcmTokens || []).forEach((t) => t && tokens.add(t))
-        })
-      }
-      const dTokens = await DeviceToken.find({ phone: { $in: phoneRegexes } }, 'token').lean()
-      dTokens.forEach((d) => d.token && tokens.add(d.token))
+    if (cleanPhones.length > 0) {
+      const devices = await DeviceToken.find({phone:{$in:cleanPhones},verified:true,role},'token').lean()
+      devices.forEach(d=>tokens.add(d.token))
     }
-
-    if (tokens.size === 0 && broadcastIfNoTokens) {
-      if (role === 'owner') {
-        const allOwners = await Owner.find({}, 'fcmTokens').lean()
-        allOwners.forEach((o) => (o.fcmTokens || []).forEach((t) => t && tokens.add(t)))
-      } else {
-        const allCustomers = await Customer.find({}, 'fcmTokens fcmToken').lean()
-        allCustomers.forEach((c) => {
-          if (c.fcmToken) tokens.add(c.fcmToken)
-          ;(c.fcmTokens || []).forEach((t) => t && tokens.add(t))
-        })
-      }
-      const fallbackDevices = await DeviceToken.find({ role: { $in: [role, 'all'] } }, 'token').lean()
-      fallbackDevices.forEach((d) => d.token && tokens.add(d.token))
-    }
-
     const tokenList = Array.from(tokens).filter((t) => typeof t === 'string' && t.trim().length > 10)
     if (tokenList.length > 0) {
       await sendPushNotification({ tokens: tokenList, title, body, data })
@@ -196,12 +173,58 @@ const isSupplierLocationMatched = (supplier, reqDoc) => {
 
 // ==================== CUSTOMER ENDPOINTS ====================
 
-// 1. Material Catalog (9 Categories + Grade/Brand/Size/Unit specs)
-export const getMaterialCatalog = async (req, res) => {
-  return successResponse(res, 'Material catalog retrieved', {
-    categories: MATERIAL_CATEGORIES,
-    specs: MATERIAL_CATALOG_SPECS,
-  })
+const published = {categoryType: 'material', status: 'Active'}
+
+async function availableNames(filter) {
+  const names = await Category.distinct('name', published)
+  return filter && filter !== 'All' ? names.filter(name => name === filter) : names
+}
+
+export async function requestMaterialCategory(req, res) {
+  const name = typeof req.body.name === 'string' ? req.body.name.normalize('NFC').trim().replace(/\s+/g,' ') : ''
+  if (!/[\p{L}\p{N}]/u.test(name) || name.length > 80 || /^(other|all)$/i.test(name)) {
+    return errorResponse(res, 'Enter a valid material category name (up to 80 characters).', 400)
+  }
+  const duplicate = () => errorResponse(res, 'This material category already exists or is awaiting publication.', 409)
+  try {
+    const item = new Category({name, categoryType:'material', status:'Inactive', submittedByOwner:true, requestedByOwner:req.mobile})
+    await item.validate()
+    if (await Category.exists({categoryType:'material', $or:[{name},{slug:item.slug}]}).collation({locale:'en', strength:2})) return duplicate()
+    await item.save()
+    return successResponse(res, 'Category submitted for admin approval.', {name}, 201)
+  } catch (err) {
+    if (err.code === 11000) return duplicate()
+    return errorResponse(res, 'Cannot submit category. Please try again.', 500)
+  }
+}
+
+// Private, just-submitted categories are usable only by their submitting owner.
+async function formCategory(name, phone) {
+  if (typeof name !== 'string') return null
+  const allowed = [{status:'Active'}]
+  if (phone) allowed.push({status:'Inactive',submittedByOwner:true,requestedByOwner:phone})
+  return Category.findOne({name, categoryType:'material', $or:allowed}).select('name status').lean()
+}
+
+export async function checkMaterialCategory(req,res,next) {
+  try {
+    const name = req.body.materialCategory
+    req.formCategory = await formCategory(name, req.user?.role === 'Owner' ? req.mobile : null)
+    if (!req.formCategory) {
+      return errorResponse(res, 'Select a published material category. Refresh the list and try again.', 400)
+    }
+    return next()
+  } catch (err) { return next(err) }
+}
+
+export const getMaterialCatalog = async (req, res, next) => {
+  try {
+    const items = await Category.find(published).sort({name:1}).select('name image').lean()
+    const approved = await MaterialBrand.find({status:'Approved'}).sort({name:1}).select('name categoryId field').lean()
+    const categories = items.map(item => item.name)
+    const specs = Object.fromEntries(items.map(item => [item.name, materialSpecs(item, approved)]))
+    return successResponse(res, 'Material catalog retrieved', {categories, items, specs, customSpec:MATERIAL_CATALOG_SPECS['Other Materials']})
+  } catch (err) { return next(err) }
 }
 
 // 2. Customer: Post Material Requirement + Auto-Match Nearby Suppliers & Notify
@@ -237,7 +260,7 @@ export const createMaterialRequirement = async (req, res) => {
       notes = '',
     } = req.body
 
-    if (!customerPhone || !materialCategory || !quantity || !deliveryLocation || !requiredDate) {
+    if (!customerPhone || !materialCategory || (!Number.isFinite(+quantity) || +quantity <= 0) || !deliveryLocation || !requiredDate) {
       return errorResponse(
         res,
         'customerPhone, materialCategory, quantity, deliveryLocation, and requiredDate are required',
@@ -253,7 +276,7 @@ export const createMaterialRequirement = async (req, res) => {
     }).lean()
 
     const tempReq = { city, deliveryLocation, latitude, longitude }
-    const matchedSuppliers = activeSuppliers.filter((s) => isSupplierLocationMatched(s, tempReq))
+    const matchedSuppliers = activeSuppliers.filter((s) => mobile(s.ownerPhone)!==req.mobile && isSupplierLocationMatched(s, tempReq))
 
     const pLat = typeof pickupLat === 'number' ? pickupLat : (pickupLat != null && pickupLat !== '' ? Number(pickupLat) : null)
     const pLng = typeof pickupLng === 'number' ? pickupLng : (pickupLng != null && pickupLng !== '' ? Number(pickupLng) : null)
@@ -313,7 +336,6 @@ export const createMaterialRequirement = async (req, res) => {
       role: 'owner',
       title: `🧱 New Material Requirement: ${materialCategory}`,
       body: `${requirement.reqCode}: ${materialCategory}${rmcLabel} at ${deliveryLocation} on ${requiredDate}. Tap to send quotation!`,
-      broadcastIfNoTokens: true,
       data: {
         type: 'material_requirement_match',
         requirementId: requirement._id.toString(),
@@ -373,6 +395,7 @@ export const getRequirementQuotations = async (req, res) => {
   try {
     const { reqId } = req.params
     const requirement = await MaterialRequirement.findById(reqId).lean()
+    if (requirement && mobile(requirement.customerPhone) !== req.mobile) return errorResponse(res,'This request belongs to another account.',403)
     if (!requirement) {
       return errorResponse(res, 'Material requirement not found', 404)
     }
@@ -384,7 +407,7 @@ export const getRequirementQuotations = async (req, res) => {
       .sort({ totalPrice: 1, createdAt: -1 })
       .lean()
 
-    const sanitized = quotations.map((q) => ({
+    const sanitized = quotations.filter(q => mobile(q.supplierPhone) !== req.mobile).map((q) => ({
       ...q,
       supplierPhone: requirement.adminContactAllowed ? q.supplierPhone : 'Contact via Admin',
       phoneHidden: !requirement.adminContactAllowed,
@@ -423,7 +446,7 @@ export const getMyMaterialQuotations = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean()
 
-    const sanitized = quotations.map((q) => {
+    const sanitized = quotations.filter(q => mobile(q.supplierPhone) !== req.mobile).map((q) => {
       const parent = reqMap.get(q.requirementId?.toString()) || {}
       return {
         ...q,
@@ -455,6 +478,12 @@ export const confirmMaterialOrder = async (req, res) => {
     if (!requirement) return errorResponse(res, 'Material requirement not found', 404)
     if (!quotation) return errorResponse(res, 'Material quotation not found', 404)
 
+    if (mobile(requirement.customerPhone) !== req.mobile || String(quotation.requirementId) !== String(requirement._id))
+      return errorResponse(res,'This quote does not belong to your request.',403)
+    if (mobile(quotation.supplierPhone) === req.mobile)
+      return errorResponse(res, 'You cannot place an order on your own listing.', 403)
+    if (!['Open','Matched','Quoted'].includes(requirement.status) || !['Pending','Forwarded'].includes(quotation.status))
+      return errorResponse(res,'This quote is no longer available.',409)
     quotation.status = 'Accepted'
     await quotation.save()
 
@@ -586,13 +615,13 @@ export const browseMaterialSuppliers = async (req, res) => {
       verificationStatus: { $ne: 'Rejected' },
       inStock: true,
     }
-    if (category && category !== 'All') {
-      filter.materialCategory = category
-    }
+    filter.materialCategory = { $in: await availableNames(category) }
 
     const [suppliers, legacyListings] = await Promise.all([
       MaterialSupplierListing.find(filter).sort({ createdAt: -1 }).lean(),
-      Listing.find({ type: 'Material', status: 'Active', approvalStatus: 'Approved' })
+      Listing.find({ type: 'MaterialSupply', availability:{$ne:'Sold'},
+        $or: [{'specifications.materialCategory': filter.materialCategory},
+          {'specifications.materialCategory': {$exists:false}, category:filter.materialCategory}], status: 'Active', approvalStatus: 'Approved' })
         .sort({ createdAt: -1 })
         .lean(),
     ])
@@ -609,6 +638,7 @@ export const browseMaterialSuppliers = async (req, res) => {
       })
       .map((s) => ({
         ...s,
+        isOwnListing: isOwnListing(req, s),
         ownerPhone: 'Contact via Admin',
         phoneHidden: true,
         source: 'material_supplier',
@@ -616,10 +646,6 @@ export const browseMaterialSuppliers = async (req, res) => {
 
     const mappedLegacy = legacyListings
       .filter((l) => {
-        if (category && category !== 'All') {
-          const cat = `${l.category || ''} ${l.title || ''}`.toLowerCase()
-          if (!cat.includes(category.toLowerCase().split('/')[0])) return false
-        }
         if (locLower) {
           const locStr = `${l.location?.city || ''} ${l.location?.address || ''}`.toLowerCase()
           if (!locStr.includes(locLower)) return false
@@ -630,17 +656,19 @@ export const browseMaterialSuppliers = async (req, res) => {
         _id: l._id,
         supplierCode: l.listingCode || 'MAT',
         ownerName: l.ownerName || 'Verified Supplier',
+        isOwnListing: isOwnListing(req, l),
         ownerPhone: 'Contact via Admin',
         phoneHidden: true,
-        businessName: l.ownerName || 'Verified Supplier',
+        businessName: l.ownerName || 'Supplier',
         plantLocation: l.location?.address || l.location?.city || '',
         city: l.location?.city || '',
-        materialCategory: l.category || 'Other Materials',
+        materialCategory: l.specifications?.materialCategory || l.category,
+        image: l.image || l.images?.[0] || '',
         materialName: l.title || 'Construction Material',
         grade: l.specifications?.grade || '',
-        unit: l.specifications?.unit || l.rateUnit || 'Ton',
-        ratePerUnit: Number((l.rateOrPrice || '').toString().replace(/[^\d.]/g, '')) || 0,
-        stockQuantity: 100,
+        unit: l.specifications?.supplyUnit || l.specifications?.unit || l.rateUnit || '',
+        ratePerUnit: Number(String(l.rateOrPrice || '').replace(/,/g, '').match(/\d+(?:\.\d+)?/)?.[0]) || 0,
+        stockQuantity: l.specifications?.stockQuantity ?? null,
         inStock: true,
         verificationStatus: 'Verified',
         source: 'listing',
@@ -685,7 +713,9 @@ export const addSupplierMaterial = async (req, res) => {
       notes = '',
     } = req.body
 
-    if (!ownerPhone || !plantLocation || !materialCategory || ratePerUnit === undefined) {
+    if(!Number.isFinite(+stockQuantity) || +stockQuantity < 0 || !Number.isFinite(+deliveryRadiusKm) || +deliveryRadiusKm<=0)
+      return errorResponse(res,'Enter a non-negative stock quantity and positive delivery radius.',400)
+    if (!ownerPhone || !plantLocation || !materialCategory || (!Number.isFinite(+ratePerUnit) || +ratePerUnit <= 0)) {
       return errorResponse(
         res,
         'ownerPhone, plantLocation, materialCategory, and ratePerUnit are required',
@@ -776,6 +806,9 @@ export const updateSupplierStockAndRate = async (req, res) => {
     for (const key of allowed) {
       if (req.body[key] !== undefined) updates[key] = req.body[key]
     }
+    if(['stockQuantity','deliveryRadiusKm','ratePerUnit'].some(key=>key in updates &&
+        (!Number.isFinite(+updates[key]) || (key==='stockQuantity'?+updates[key]<0:+updates[key]<=0))))
+      return errorResponse(res,'Check stock, rate and delivery radius.',400)
     if (updates.stockQuantity !== undefined && Number(updates.stockQuantity) <= 0) {
       updates.inStock = false
       updates.status = 'Out of Stock'
@@ -783,7 +816,7 @@ export const updateSupplierStockAndRate = async (req, res) => {
       updates.status = 'Active'
     }
 
-    const updated = await MaterialSupplierListing.findByIdAndUpdate(id, updates, { new: true })
+    const updated = await MaterialSupplierListing.findOneAndUpdate({_id:id,ownerPhone:req.mobile}, updates, {new:true,runValidators:true})
     if (!updated) return errorResponse(res, 'Material stock entry not found', 404)
 
     return successResponse(res, 'Stock and rate updated successfully', { supplierMaterial: updated })
@@ -798,10 +831,8 @@ export const findCustomerRequirementsForSupplier = async (req, res) => {
     const cleanPhone = normalizePhone(req.query.ownerPhone || req.user?.phone || '')
     const { category, location } = req.query
 
-    const filter = { status: { $in: ['Open', 'Matched', 'Quoted'] } }
-    if (category && category !== 'All') {
-      filter.materialCategory = category
-    }
+    const filter = { customerPhone: { $ne:req.mobile }, status: { $in: ['Open', 'Matched', 'Quoted'] } }
+    filter.materialCategory = { $in: await availableNames(category) }
 
     const requirements = await MaterialRequirement.find(filter).sort({ createdAt: -1 }).lean()
 
@@ -824,6 +855,7 @@ export const findCustomerRequirementsForSupplier = async (req, res) => {
 
     const list = requirements
       .filter((r) => {
+        if (mobile(r.customerPhone) === req.mobile) return false
         if (!locLower) return true
         return (
           (r.deliveryLocation || '').toLowerCase().includes(locLower) ||
@@ -883,6 +915,14 @@ export const sendMaterialQuotation = async (req, res) => {
     const requirement = await MaterialRequirement.findById(requirementId)
     if (!requirement) return errorResponse(res, 'Material requirement not found', 404)
 
+    if (mobile(requirement.customerPhone) === req.mobile)
+      return errorResponse(res,'You cannot submit a quotation on your own post.',403)
+    if (!['Open','Matched','Quoted'].includes(requirement.status))
+      return errorResponse(res,'This request is closed.',409)
+    if (supplierListingId && !await MaterialSupplierListing.exists({_id:supplierListingId, ownerPhone:req.mobile}))
+      return errorResponse(res,'Select one of your own listings.',403)
+    if ([materialAmount,ratePerUnit,gstAmount,gstPercent,transportCharge,pumpCharge].some(x=>!Number.isFinite(Number(x)) || Number(x)<0) || Number(gstPercent)>100)
+      return errorResponse(res,'Enter valid charges and a GST rate between 0 and 100.',400)
     const matAmtNum = Number(materialAmount) || 0
     const gstPctNum = Number(gstPercent) || 0
     const gstAmtNum =
@@ -893,7 +933,7 @@ export const sendMaterialQuotation = async (req, res) => {
       Number(totalPrice) ||
       matAmtNum + gstAmtNum + Number(transportCharge || 0) + Number(pumpCharge || 0)
 
-    if (!computedTotal || isNaN(computedTotal)) {
+    if (!Number.isFinite(computedTotal) || computedTotal <= 0 || (totalPrice != null && Number(totalPrice) <= 0)) {
       return errorResponse(res, 'Please enter a valid numeric totalPrice', 400)
     }
 
@@ -994,7 +1034,7 @@ export const getAdminMaterialOverview = async (req, res) => {
   try {
     const [suppliers, legacyMaterialListings, requirements, quotations, orders] = await Promise.all([
       MaterialSupplierListing.find().sort({ createdAt: -1 }).lean(),
-      Listing.find({ type: 'Material' }).sort({ createdAt: -1 }).lean(),
+      Listing.find({ type: 'MaterialSupply' }).sort({ createdAt: -1 }).lean(),
       MaterialRequirement.find().sort({ createdAt: -1 }).lean(),
       MaterialQuotation.find()
         .populate(
@@ -1015,6 +1055,7 @@ export const getAdminMaterialOverview = async (req, res) => {
       requirements,
       quotations,
       orders,
+      brands: await MaterialBrand.find().sort({createdAt:-1}).lean(),
       stats: {
         totalSuppliers: suppliers.length + legacyMaterialListings.length,
         pendingSupplierVerifications: suppliers.filter((s) => s.verificationStatus === 'Pending').length,
@@ -1109,6 +1150,7 @@ export const adminMatchRequirementAndSupplier = async (req, res) => {
     if (!requirement) return errorResponse(res, 'Requirement not found', 404)
     if (!supplier) return errorResponse(res, 'Supplier listing not found', 404)
 
+    if (mobile(requirement.customerPhone) === mobile(supplier.ownerPhone)) return errorResponse(res,'Cannot match a user with their own post.',409)
     if (!requirement.matchedSupplierIds.some((id) => id.toString() === supplier._id.toString())) {
       requirement.matchedSupplierIds.push(supplier._id)
     }
@@ -1152,6 +1194,9 @@ export const adminMatchRequirementAndSupplier = async (req, res) => {
 // 19. Admin: Update Material Quotation Status / Price / Notes
 export const adminUpdateMaterialQuotation = async (req, res) => {
   try {
+    const amount=req.body.totalPrice
+    if(amount!==undefined && (!Number.isFinite(Number(amount)) || Number(amount)<=0))
+      return errorResponse(res,'Enter a quotation price greater than zero.',400)
     const { id } = req.params
     const updates = {}
     if (req.body.status !== undefined) updates.status = req.body.status
@@ -1247,4 +1292,72 @@ export const adminUpdateMaterialOrder = async (req, res) => {
   } catch (error) {
     return errorResponse(res, error.message, 500)
   }
+}
+
+const specKeys = {grade:'grades',unit:'units',brand:'brands',size:'sizes'}
+const normalizeOption = value => typeof value === 'string' ? value.normalize('NFC').trim().replace(/\s+/g,' ') : ''
+
+function materialSpecs(category, approved) {
+  const base = category.status !== 'Inactive' && Object.hasOwn(MATERIAL_CATALOG_SPECS,category.name)
+    ? MATERIAL_CATALOG_SPECS[category.name] : MATERIAL_CATALOG_SPECS['Other Materials']
+  const result = {...base}
+  for (const key of Object.values(specKeys)) result[key] = [...base[key]]
+  for (const option of approved) {
+    // Requests predating category-scoped options are RMC brands.
+    if (option.categoryId ? String(option.categoryId) !== String(category._id) : category.name !== 'RMC Concrete') continue
+    const list = result[specKeys[option.field || 'brand']]
+    if (list && !list.some(v=>v.toLowerCase()===option.name.toLowerCase())) list.push(option.name)
+  }
+  return result
+}
+
+export async function requestBrand(req,res) {
+  const {field='brand',category='RMC Concrete'} = req.body
+  const name = normalizeOption(req.body.name)
+  if (typeof field !== 'string' || !Object.hasOwn(specKeys,field) || typeof category !== 'string')
+    return errorResponse(res,'Select a valid material and option type.',400)
+  if (!name || name.length>60 || !/[\p{L}\p{N}]/u.test(name) || /[<>]/.test(name) || /^other$/i.test(name))
+    return errorResponse(res,'Enter a valid value (up to 60 characters).',400)
+  try {
+    const item = await formCategory(category, req.user?.role === 'Owner' ? req.mobile : null)
+    if (!item) return errorResponse(res,'Select a published material category.',400)
+    const normalized = name.toLowerCase()
+    const existing = materialSpecs(item,[])[specKeys[field]]
+    if (existing.some(v=>normalizeOption(v).toLowerCase()===normalized))
+      return errorResponse(res,'This option already exists.',409)
+    if (category==='RMC Concrete' && field==='brand' && await MaterialBrand.exists({key:normalized,categoryId:{$exists:false}}))
+      return errorResponse(res,'This brand has already been submitted.',409)
+    const key = String(item._id)+':'+field+':'+normalized
+    await MaterialBrand.create({name,key,category,categoryId:item._id,field,requestedBy:req.mobile})
+    return successResponse(res,'Option submitted for admin approval.',{},201)
+  } catch(e) {
+    if(e.code===11000) return errorResponse(res,'This option has already been submitted.',409)
+    return errorResponse(res,'Could not save this option. Please try again.',500)
+  }
+}
+export async function reviewBrand(req,res){
+  const {status}=req.body
+  if(!['Approved','Rejected'].includes(status) || !/^[a-f0-9]{24}$/i.test(req.params.id)) return errorResponse(res,'Invalid review.',400)
+  const brand=await MaterialBrand.findOneAndUpdate({_id:req.params.id,status:'Pending'},{status,reviewedBy:req.user.id},{new:true})
+  if(!brand) return errorResponse(res,'Request unavailable or already reviewed.',409)
+  return successResponse(res,'Material option review saved.',{brand})
+}
+export async function checkBrand(req,res,next){
+  try {
+    const category = req.formCategory || await formCategory(req.body.materialCategory, null)
+    if (!category) return errorResponse(res,'Select a published material category.',400)
+    const allowed = [{status:'Approved'}]
+    if (req.mobile) allowed.push({status:'Pending',requestedBy:req.mobile})
+    const choices = await MaterialBrand.find({$and:[
+      {$or:allowed},
+      {$or:[{categoryId:category._id}, ...(category.name==='RMC Concrete'?[{categoryId:{$exists:false}}]:[])]}
+    ]}).select('name categoryId field').lean()
+    const specs = materialSpecs(category,choices)
+    for (const [field,key] of Object.entries(specKeys)) {
+      const value = req.body[field]
+      if (value != null && value !== '' && !specs[key].includes(value))
+        return errorResponse(res,'Please select an approved '+field+' for this material.',400)
+    }
+    return next()
+  } catch (err) {return next(err)}
 }

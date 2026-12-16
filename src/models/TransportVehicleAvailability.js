@@ -9,15 +9,7 @@ const transportVehicleAvailabilitySchema = new mongoose.Schema(
     vehicleType: {
       type: String,
       required: true,
-      enum: [
-        'Low Bed Trailer',
-        'Semi Low Bed Trailer',
-        'Flat Bed Trailer',
-        'Hyva / Dumper',
-        'Truck',
-        'Pickup / Mini Truck',
-      ],
-      default: 'Low Bed Trailer',
+      trim: true,
     },
     vehicleNumber: { type: String, default: '', trim: true },
     loadingCapacity: { type: String, required: true, trim: true },

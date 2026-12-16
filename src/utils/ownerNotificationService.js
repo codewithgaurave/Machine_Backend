@@ -1,4 +1,5 @@
-import { Owner } from '../models/Owner.js'
+import { DeviceToken } from '../models/DeviceToken.js'
+import { mobile } from '../middlewares/authMiddleware.js'
 import { Notification } from '../models/Notification.js'
 import { sendPushNotification } from './fcmService.js'
 
@@ -49,7 +50,10 @@ export const notifyOwnerOnListingStatusChange = async ({
     }
 
     // 2. Save in Database as Notification record for in-app Notifications Screen
-    await Notification.create({
+    const phone = mobile(rawPhone)
+    if (!/^\d{10}$/.test(phone)) return
+    const notice = await Notification.create({
+      recipientPhones:[phone], targetScreen,
       title,
       message,
       type: 'Push',
@@ -60,17 +64,7 @@ export const notifyOwnerOnListingStatusChange = async ({
     })
 
     // 3. Find Owner & FCM Tokens
-    let fcmTokens = []
-    if (rawPhone) {
-      const ownerDoc = await Owner.findOne({
-        phone: { $regex: new RegExp(rawPhone, 'i') },
-      }).lean()
-
-      if (ownerDoc && Array.isArray(ownerDoc.fcmTokens) && ownerDoc.fcmTokens.length > 0) {
-        fcmTokens = ownerDoc.fcmTokens.filter(Boolean)
-      }
-    }
-
+    const fcmTokens = await DeviceToken.distinct('token',{phone,verified:true,role:'owner'})
     console.log(`[Notification] Sending to owner ${ownerName} (${rawPhone}) - Tokens found: ${fcmTokens.length}`)
 
     // 4. Send FCM Push Notification with payload data for click redirect
@@ -81,7 +75,7 @@ export const notifyOwnerOnListingStatusChange = async ({
         body: message,
         imageUrl: listing.image || (Array.isArray(listing.images) ? listing.images[0] : ''),
         data: {
-          type: 'listing_status_change',
+          type: 'listing_status_change', notificationId:String(notice._id), audience:'Owners',
           status: statusType,
           listingId: listingId,
           targetScreen: targetScreen, // Used by Flutter app to route to My Listings or Listing Detail

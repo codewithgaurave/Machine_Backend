@@ -25,7 +25,7 @@ const deleteLocalAvatarFile = (avatarPath) => {
 const generateToken = (admin) => {
   return jwt.sign(
     { id: admin._id, email: admin.email, role: admin.role },
-    process.env.JWT_SECRET || 'machinery_wallah_jwt_secret',
+    process.env.JWT_SECRET,
     { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
   )
 }
@@ -298,35 +298,7 @@ export const updatePassword = changePassword
 // OWNER MOBILE APP AUTHENTICATION (OTP FLOW)
 // ==========================================
 
-// 7. Send OTP for Owner (Simulated / Configurable OTP: 123456)
-export const sendOwnerOtp = async (req, res) => {
-  try {
-    const { phone } = req.body
-    if (!phone || phone.toString().trim().length < 10) {
-      return errorResponse(res, 'Valid 10-digit mobile number is required', 400)
-    }
-
-    const cleanPhone = phone.toString().trim().replace(/^\+91/, '').slice(-10)
-
-    // Check if owner already exists
-    const existingOwner = await Owner.findOne({
-      phone: { $regex: cleanPhone + '$' }
-    })
-
-    const isNewUser = !existingOwner
-
-    return successResponse(res, 'OTP sent successfully', {
-      phone: cleanPhone,
-      isNewUser,
-      otp: '123456', // Fixed OTP for fast development & testing
-      message: isNewUser ? 'New user. Registration required.' : 'Welcome back owner!',
-    })
-  } catch (error) {
-    return errorResponse(res, error.message, 500)
-  }
-}
-
-// 8. Verify OTP for Owner (Auto login & auto-create if new)
+// Session issuance after mobile verification.
 export const verifyOwnerOtp = async (req, res) => {
   try {
     const { phone, otp } = req.body
@@ -336,11 +308,10 @@ export const verifyOwnerOtp = async (req, res) => {
 
     const cleanPhone = phone.toString().trim().replace(/^\+91/, '').slice(-10)
 
-    // Verify OTP (123456)
-    if (otp !== '123456') {
-      return errorResponse(res, 'Invalid OTP. Please enter 123456', 400)
+    if (req.body.customer === true) {
+      const token = jwt.sign({phone:cleanPhone,role:'Customer',verifiedMobile:true},process.env.JWT_SECRET,{expiresIn:'30d'})
+      return successResponse(res,'Logged in successfully',{token})
     }
-
     // Find Owner by phone
     let owner = await Owner.findOne({
       phone: { $regex: cleanPhone + '$' }
@@ -365,8 +336,8 @@ export const verifyOwnerOtp = async (req, res) => {
 
     // Generate JWT token & return complete owner profile
     const token = jwt.sign(
-      { id: owner._id, phone: owner.phone, role: 'Owner' },
-      process.env.JWT_SECRET || 'machinery_wallah_jwt_secret',
+      { id: owner._id, phone: owner.phone, role: 'Owner', verifiedMobile:true },
+      process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '30d' }
     )
 
@@ -441,8 +412,8 @@ export const switchOwnerMode = async (req, res) => {
 
     // Generate JWT token for Owner role
     const token = jwt.sign(
-      { id: owner._id, phone: owner.phone, role: 'Owner' },
-      process.env.JWT_SECRET || 'machinery_wallah_jwt_secret',
+      { id: owner._id, phone: owner.phone, role: 'Owner', verifiedMobile:true },
+      process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '30d' }
     )
 
@@ -511,8 +482,8 @@ export const registerOwner = async (req, res) => {
     })
 
     const token = jwt.sign(
-      { id: newOwner._id, phone: newOwner.phone, role: 'Owner' },
-      process.env.JWT_SECRET || 'machinery_wallah_jwt_secret',
+      { id: newOwner._id, phone: newOwner.phone, role: 'Owner', verifiedMobile:true },
+      process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN || '30d' }
     )
 

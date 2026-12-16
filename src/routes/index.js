@@ -1,3 +1,5 @@
+import { imageData } from '../middlewares/imageData.js'
+import {protect} from '../middlewares/authMiddleware.js'
 import express from 'express'
 import authRoutes from './authRoutes.js'
 import dashboardRoutes from './dashboardRoutes.js'
@@ -21,6 +23,8 @@ import materialRoutes from './materialRoutes.js'
 
 const router = express.Router()
 
+router.use(imageData)
+
 // Mount sub-routes
 router.use('/auth', authRoutes)
 router.use('/dashboard', dashboardRoutes)
@@ -34,11 +38,11 @@ router.use('/enquiries', enquiryRoutes)
 router.use('/reports', reportRoutes)
 router.use('/locations', locationRoutes)
 router.use('/notifications', notificationRoutes)
-router.use('/content', contentRoutes)
-router.use('/analytics', analyticsRoutes)
+router.use('/content', protect, contentRoutes)
+router.use('/analytics', protect, analyticsRoutes)
 router.use('/support', supportRoutes)
 router.use('/upload', uploadRoutes)
-router.use('/users', userManageRoutes)
+router.use('/users', protect, userManageRoutes)
 router.use('/transport', transportRoutes)
 router.use('/material', materialRoutes)
 
@@ -46,7 +50,7 @@ router.use('/material', materialRoutes)
 router.get('/health', (req, res) => {
   res.status(200).json({
     success: true,
-    message: 'Machinery Wallah API is running successfully',
+    message: 'Machine Wallah API is running successfully',
     timestamp: new Date().toISOString(),
   })
 })

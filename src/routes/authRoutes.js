@@ -1,3 +1,5 @@
+import { appOnly, ownerOnly, protect } from '../middlewares/authMiddleware.js'
+import {sendCode,verifyCode} from '../middlewares/mobileOtp.js'
 import express from 'express'
 import {
   registerAdmin,
@@ -7,7 +9,7 @@ import {
   changePassword,
   uploadAvatar,
   logoutOtherSessions,
-  sendOwnerOtp,
+
   verifyOwnerOtp,
   switchOwnerMode,
   registerOwner,
@@ -15,7 +17,6 @@ import {
   updateOwnerProfile,
   uploadOwnerAvatar,
 } from '../controllers/authController.js'
-import { protect } from '../middlewares/authMiddleware.js'
 import { uploadProfilePhoto } from '../middlewares/uploadMiddleware.js'
 
 const router = express.Router()
@@ -23,18 +24,18 @@ const router = express.Router()
 // ==========================================
 // PUBLIC OWNER APP AUTH ROUTES
 // ==========================================
-router.post('/owner/send-otp', sendOwnerOtp)
-router.post('/owner/verify-otp', verifyOwnerOtp)
-router.post('/owner/switch-mode', switchOwnerMode)
-router.post('/owner/register', registerOwner)
+router.post('/owner/send-otp', sendCode)
+router.post('/owner/verify-otp', verifyCode, verifyOwnerOtp)
+router.post('/owner/switch-mode', appOnly, switchOwnerMode)
+router.post('/owner/register', appOnly, registerOwner)
 
 // Protected Owner Profile Routes
-router.get('/owner/profile', protect, getOwnerProfile)
-router.put('/owner/profile', protect, updateOwnerProfile)
-router.post('/owner/upload-avatar', protect, uploadProfilePhoto.single('avatar'), uploadOwnerAvatar)
+router.get('/owner/profile', ownerOnly, getOwnerProfile)
+router.put('/owner/profile', ownerOnly, updateOwnerProfile)
+router.post('/owner/upload-avatar', ownerOnly, uploadProfilePhoto.single('avatar'), uploadOwnerAvatar)
 
 // Public Admin Auth Routes
-router.post('/register', registerAdmin)
+router.post('/register', protect, registerAdmin)
 router.post('/login', loginAdmin)
 
 // Protected Profile & Security Routes

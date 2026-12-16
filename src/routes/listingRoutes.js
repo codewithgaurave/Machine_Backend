@@ -1,3 +1,5 @@
+import { checkMaterialCategory } from '../controllers/materialController.js'
+import { appOnly, signedIn, publicListing, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
   getListings,
@@ -16,20 +18,20 @@ import {
   createSellListing,
   createTransportListing,
   createMaterialListing,
+  markListingSold,
   getMyListings,
   recordListingView,
 } from '../controllers/listingController.js'
-import { protect } from '../middlewares/authMiddleware.js'
 
 const router = express.Router()
 
 // Public Customer & Owner App Listing Routes (Token optional or verified)
-router.get('/', getListings)
-router.get('/my-listings', getMyListings)
-router.post('/rent', createRentListing)
-router.post('/sell', createSellListing)
-router.post('/transport', createTransportListing)
-router.post('/material', createMaterialListing)
+router.get('/', publicListing, getListings)
+router.get('/my-listings', appOnly, getMyListings)
+router.post('/rent', appOnly, createRentListing)
+router.post('/sell', appOnly, createSellListing)
+router.post('/transport', appOnly, createTransportListing)
+router.post('/material', appOnly, checkMaterialCategory, createMaterialListing)
 
 // Admin Protected Static Routes (MUST come before /:id wildcard routes)
 router.get('/promoted', protect, getPromotedListings)
@@ -40,8 +42,9 @@ router.post('/bulk-status', protect, bulkUpdateStatus)
 router.post('/bulk-delete', protect, bulkDeleteListings)
 
 // Public view counter & single listing lookup/update by ID
+router.patch('/:id/sold', appOnly, markListingSold)
 router.post('/:id/view', recordListingView)
-router.route('/:id').get(getListingById).put(updateListing)
+router.route('/:id').get(publicListing,getListingById).put(signedIn, updateListing)
 
 // Protect subsequent admin routes with JWT
 router.use(protect)

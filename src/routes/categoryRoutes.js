@@ -9,13 +9,13 @@ import {
   bulkUpdateCategoryStatus,
   bulkDeleteCategories,
 } from '../controllers/categoryController.js'
-import { protect } from '../middlewares/authMiddleware.js'
+import { protect, publicListing } from '../middlewares/authMiddleware.js'
 
 const router = express.Router()
 
 // Public GET routes for App & Web
-router.get('/', getCategories)
-router.get('/:id', getCategoryById)
+router.get('/', publicListing, getCategories)
+router.get('/:id', publicListing, getCategoryById)
 
 // Protected Admin/Write routes
 router.post('/bulk-status', protect, bulkUpdateCategoryStatus)

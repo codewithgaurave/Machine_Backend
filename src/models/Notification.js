@@ -9,6 +9,12 @@ const notificationSchema = new mongoose.Schema(
       enum: ['Push', 'Email', 'SMS', 'System', 'In-App'],
       default: 'Push',
     },
+    deletedBy: {type:[String],default:undefined,select:false},
+    readBy: {type:[String],default:undefined,select:false},
+    announcedTo: {type:[String],default:undefined,select:false},
+    targetScreen: {type:String,default:''},
+    recipientPhones: {type:[String],default:undefined,select:false},
+    broadcast: {type:Boolean,default:false},
     targetAudience: {
       type: String,
       enum: ['All Users', 'Customers', 'Owners', 'New Users', 'Users', 'Admins'],
