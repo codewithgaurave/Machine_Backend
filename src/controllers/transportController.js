@@ -14,11 +14,86 @@ import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
 const normalizePhone = mobile
 
+const phoneRegexFor = (raw = '') => {
+  const digits = normalizePhone(raw).replace(/\D/g, '').slice(-10)
+  return digits ? new RegExp(digits, 'i') : null
+}
+
 const maskPhone = (allowed) => (allowed ? null : 'Contact via Admin')
 
 const extractCityKeyword = (loc = '') => {
   const firstPart = loc.toString().split(',')[0].split('(')[0].trim().toLowerCase()
   return firstPart.length >= 3 ? firstPart : loc.toString().trim().toLowerCase()
+}
+
+const ensureBookingForAcceptedQuotation = async (quotation, loadDoc = null) => {
+  if (!quotation?._id) return null
+  const load =
+    loadDoc && loadDoc.machineName
+      ? loadDoc
+      : quotation.loadId
+        ? await TransportLoad.findById(quotation.loadId).lean()
+        : null
+  if (!load?._id) return null
+
+  const existing = await TransportBooking.findOne({
+    $or: [{ quotationId: quotation._id }, { loadId: load._id }],
+  }).lean()
+  if (existing) return existing
+
+  await TransportQuotation.updateMany(
+    { loadId: load._id, _id: { $ne: quotation._id }, status: { $in: ['Pending', 'Forwarded'] } },
+    { $set: { status: 'Rejected' } }
+  )
+  if (!['Booked', 'Completed'].includes(load.status)) {
+    await TransportLoad.findByIdAndUpdate(load._id, { status: 'Booked' })
+  }
+
+  const booking = await TransportBooking.create({
+    loadId: load._id,
+    quotationId: quotation._id,
+    customerName: load.customerName || 'Customer',
+    customerPhone: load.customerPhone,
+    ownerName: quotation.ownerName || 'Transporter',
+    ownerPhone: quotation.ownerPhone,
+    pickupLocation: load.pickupLocation,
+    dropLocation: load.dropLocation,
+    vehicleType: quotation.vehicleType || load.vehicleType || 'Truck',
+    machineName: load.machineName || 'Load',
+    tripType: load.tripType || 'One Way',
+    transportDate: load.transportDate || '',
+    agreedAmount: Number(quotation.quotedPrice) || 0,
+    bookingStatus: load.status === 'Completed' ? 'Completed' : 'Confirmed',
+    paymentStatus: 'Pending',
+    adminContactAllowed: load.adminContactAllowed || false,
+  })
+  return booking.toObject()
+}
+
+const syncMissingTransportBookings = async ({ cleanPhone, role = 'customer' }) => {
+  const regex = phoneRegexFor(cleanPhone)
+  if (!regex) return
+  if (role === 'owner') {
+    const acceptedQuotes = await TransportQuotation.find({
+      ownerPhone: regex,
+      status: 'Accepted',
+    })
+      .populate('loadId')
+      .lean()
+    for (const q of acceptedQuotes) {
+      await ensureBookingForAcceptedQuotation(q, q.loadId)
+    }
+    return
+  }
+  const customerLoads = await TransportLoad.find({ customerPhone: regex }).select('_id').lean()
+  if (customerLoads.length === 0) return
+  const acceptedQuotes = await TransportQuotation.find({
+    loadId: { $in: customerLoads.map((l) => l._id) },
+    status: 'Accepted',
+  }).lean()
+  for (const q of acceptedQuotes) {
+    await ensureBookingForAcceptedQuotation(q)
+  }
 }
 
 const activeVehicle = name => typeof name === 'string' && Category.exists({name,categoryType:'transport',status:'Active'})
@@ -350,16 +425,24 @@ export const getAvailableVehicles = async (req, res) => {
         .lean(),
     ])
 
-    const locLower = (location || '').trim().toLowerCase()
+    const locRaw = (location || '').trim().toLowerCase()
+    const locTokens = locRaw
+      ? locRaw.split(/[\s,()]+/).map((t) => t.trim()).filter((t) => t.length >= 2)
+      : []
+    const matchesLocation = (haystack) => {
+      if (!locRaw) return true
+      const h = String(haystack || '').toLowerCase()
+      if (!h) return false
+      if (h.includes(locRaw)) return true
+      const cityKw = extractCityKeyword(locRaw)
+      if (cityKw.length >= 3 && h.includes(cityKw)) return true
+      return locTokens.length > 0 && locTokens.every((t) => h.includes(t))
+    }
 
     const mappedPosts = availPosts
-      .filter((v) => {
-        if (!locLower) return true
-        return (
-          (v.currentLocation || '').toLowerCase().includes(locLower) ||
-          (v.returnDestination || '').toLowerCase().includes(locLower)
-        )
-      })
+      .filter((v) =>
+        matchesLocation(`${v.currentLocation || ''} ${v.returnDestination || ''}`)
+      )
       .map((v) => ({
         _id: v._id,
         source: 'availability',
@@ -380,13 +463,9 @@ export const getAvailableVehicles = async (req, res) => {
       }))
 
     const mappedListings = verifiedListings
-      .filter((l) => {
-        if (locLower) {
-          const locStr = `${l.location?.city || ''} ${l.location?.address || ''}`.toLowerCase()
-          if (!locStr.includes(locLower)) return false
-        }
-        return true
-      })
+      .filter((l) =>
+        matchesLocation(`${l.location?.city || ''} ${l.location?.address || ''} ${l.specifications?.routes || ''}`)
+      )
       .map((l) => ({
         _id: l._id,
         source: 'listing',
@@ -588,10 +667,10 @@ export const getMyBookings = async (req, res) => {
       return successResponse(res, 'No phone provided', { bookings: [] })
     }
 
-    const query =
-      role === 'owner'
-        ? { ownerPhone: { $regex: new RegExp(cleanPhone, 'i') } }
-        : { customerPhone: { $regex: new RegExp(cleanPhone, 'i') } }
+    await syncMissingTransportBookings({ cleanPhone, role })
+
+    const phoneRegex = phoneRegexFor(cleanPhone)
+    const query = role === 'owner' ? { ownerPhone: phoneRegex } : { customerPhone: phoneRegex }
 
     const bookings = await TransportBooking.find(query).sort({ createdAt: -1 }).lean()
 
@@ -882,11 +961,14 @@ export const getOwnerTransportRecords = async (req, res) => {
       })
     }
 
+    await syncMissingTransportBookings({ cleanPhone, role: 'owner' })
+    const phoneRegex = phoneRegexFor(cleanPhone)
+
     const [bookings, quotations] = await Promise.all([
-      TransportBooking.find({ ownerPhone: { $regex: new RegExp(cleanPhone, 'i') } })
+      TransportBooking.find({ ownerPhone: phoneRegex })
         .sort({ createdAt: -1 })
         .lean(),
-      TransportQuotation.find({ ownerPhone: { $regex: new RegExp(cleanPhone, 'i') } })
+      TransportQuotation.find({ ownerPhone: phoneRegex })
         .populate('loadId', 'loadCode machineName pickupLocation dropLocation transportDate status')
         .sort({ createdAt: -1 })
         .lean(),
@@ -1080,6 +1162,10 @@ export const adminUpdateQuotation = async (req, res) => {
 
     const updated = await TransportQuotation.findByIdAndUpdate(id, updates, { new: true }).populate('loadId')
     if (!updated) return errorResponse(res, 'Quotation not found', 404)
+
+    if (updated.status === 'Accepted' && updated.loadId) {
+      await ensureBookingForAcceptedQuotation(updated, updated.loadId)
+    }
 
     if (updated.loadId?.customerPhone && updated.status === 'Forwarded') {
       await sendTransportPush({
