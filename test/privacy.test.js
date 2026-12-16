@@ -85,13 +85,45 @@ test('pending RMC brands remain private until approved',async t=>{
   assert.ok(res.data.data.specs['RMC Concrete'].brands.includes(name))
 })
 
-test('missing SMS gateway prevents login',async t=>{
+test('missing SMS gateway prevents login when REQUIRE_SMS_OTP is true',async t=>{
   const url=process.env.SMS_OTP_URL
+  const strict=process.env.REQUIRE_SMS_OTP
   delete process.env.SMS_OTP_URL
-  t.after(()=>{if(url!==undefined) process.env.SMS_OTP_URL=url})
+  process.env.REQUIRE_SMS_OTP='true'
+  t.after(()=>{
+    if(url!==undefined) process.env.SMS_OTP_URL=url
+    if(strict!==undefined) process.env.REQUIRE_SMS_OTP=strict
+    else delete process.env.REQUIRE_SMS_OTP
+  })
   const res=response()
   await sendCode({body:{phone}},res)
   assert.equal(res.code,503)
+})
+
+test('fixed OTP 123456 works when SMS gateway is not configured',async t=>{
+  const url=process.env.SMS_OTP_URL
+  const strict=process.env.REQUIRE_SMS_OTP
+  delete process.env.SMS_OTP_URL
+  delete process.env.REQUIRE_SMS_OTP
+  t.after(()=>{
+    if(url!==undefined) process.env.SMS_OTP_URL=url
+    if(strict!==undefined) process.env.REQUIRE_SMS_OTP=strict
+  })
+  const codes=new Map()
+  const model=mongoose.model('LoginCode')
+  t.mock.method(model,'findOneAndUpdate',async (q,v)=>{codes.set(q._id,v.digest);return true})
+  t.mock.method(model,'findOneAndDelete',async q=>codes.get(q._id)===q.digest && codes.delete(q._id))
+  t.mock.method(model,'updateOne',async()=>{})
+  const sendRes=response()
+  await sendCode({body:{phone}},sendRes)
+  assert.equal(sendRes.code,200)
+  assert.equal(sendRes.data.success,true)
+  const wrongRes=response()
+  await verifyCode({body:{phone,otp:'000000'}},wrongRes,assert.fail)
+  assert.equal(wrongRes.code,400)
+  let verified=false
+  await verifyCode({body:{phone,otp:'123456'}},response(),()=>{verified=true})
+  assert.equal(verified,true)
 })
 
 test('API login and cross-account isolation with two simulated customers',async t=>{
