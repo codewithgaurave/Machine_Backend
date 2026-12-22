@@ -219,7 +219,12 @@ export async function checkMaterialCategory(req,res,next) {
 
 export const getMaterialCatalog = async (req, res, next) => {
   try {
-    const items = await Category.find(published).sort({name:1}).select('name image').lean()
+    const includeImages = req.query?.images !== 'false'
+    const rawItems = await Category.find(published)
+      .sort({name:1})
+      .select(includeImages ? 'name image' : 'name')
+      .lean()
+    const items = includeImages ? rawItems : rawItems.map(item => ({...item, image: ''}))
     const approved = await MaterialBrand.find({status:'Approved'}).sort({name:1}).select('name categoryId field').lean()
     const categories = items.map(item => item.name)
     const specs = Object.fromEntries(items.map(item => [item.name, materialSpecs(item, approved)]))
