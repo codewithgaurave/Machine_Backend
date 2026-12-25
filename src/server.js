@@ -20,6 +20,8 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`🚀 Server running in ${process.env.NODE_ENV || 'development'} mode on http://${HOST}:${PORT}`)
   console.log(`📋 API Health Check: http://localhost:${PORT}/api/v1/health`)
 })
+server.keepAliveTimeout = 65000
+server.headersTimeout = 66000
 
 // Initialize Real-Time Socket.IO
 initSocket(server)

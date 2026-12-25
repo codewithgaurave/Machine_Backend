@@ -151,6 +151,9 @@ const listingSchema = new mongoose.Schema(
 
 listingSchema.index({ 'location.geo': '2dsphere' })
 listingSchema.index({ 'location.city': 1 })
+listingSchema.index({ status: 1, approvalStatus: 1, availability: 1, type: 1, createdAt: -1 })
+listingSchema.index({ status: 1, approvalStatus: 1, createdAt: -1 })
+listingSchema.index({ ownerPhone: 1, createdAt: -1 })
 
 // Auto-generate unique listingCode if not present (e.g. MH-1001) and sync coordinates
 listingSchema.pre('save', async function (next) {

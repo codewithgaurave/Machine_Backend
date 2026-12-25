@@ -1,5 +1,15 @@
 import { publicListing, appOnly, ownerOnly, protect } from '../middlewares/authMiddleware.js'
-import {requestBrand, reviewBrand, checkBrand} from '../controllers/materialController.js'
+import {
+  requestBrand,
+  reviewBrand,
+  checkBrand,
+  getAdminMaterialOptions,
+  adminCreateMaterialOption,
+  adminUpdateMaterialOption,
+  adminToggleMaterialOptionStatus,
+  adminDeleteMaterialOption,
+  supplierUpdateMaterialOrderStatus,
+} from '../controllers/materialController.js'
 import express from 'express'
 import {
   getMaterialCatalog, requestMaterialCategory, checkMaterialCategory,
@@ -47,10 +57,17 @@ router.patch('/supplier/listings/:id', appOnly, updateSupplierStockAndRate)
 router.get('/requirements/open', appOnly, findCustomerRequirementsForSupplier)
 router.post('/quotations', appOnly, sendMaterialQuotation)
 router.get('/records/my', appOnly, getSupplierMaterialRecords)
+router.patch('/orders/:id/status', ownerOnly, supplierUpdateMaterialOrderStatus)
 
 // Admin Panel Material Division Routes (JWT Protected)
 router.use('/admin', protect)
 router.get('/admin/overview', getAdminMaterialOverview)
+router.get('/admin/options', getAdminMaterialOptions)
+router.post('/admin/options', adminCreateMaterialOption)
+router.put('/admin/options/:id', adminUpdateMaterialOption)
+router.patch('/admin/options/:id', adminUpdateMaterialOption)
+router.patch('/admin/options/:id/status', adminToggleMaterialOptionStatus)
+router.delete('/admin/options/:id', adminDeleteMaterialOption)
 router.patch('/admin/suppliers/:id', adminUpdateSupplierListing)
 router.patch('/admin/requirements/:id', adminUpdateMaterialRequirement)
 router.post('/admin/match', adminMatchRequirementAndSupplier)

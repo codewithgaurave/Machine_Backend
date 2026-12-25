@@ -15,6 +15,8 @@ const categorySchema = new mongoose.Schema(
     machinesCount: { type: Number, default: 0 },
     requestedByOwner: { type: String, select: false },
     submittedByOwner: { type: Boolean, default: false },
+    gradesSeeded: { type: Boolean, default: false },
+    gradesSeededVersion: { type: Number, default: 0 },
     categoryType: {
       type: String,
       default: 'rent',

@@ -32,8 +32,8 @@ const transportBookingSchema = new mongoose.Schema(
     agreedAmount: { type: Number, required: true, default: 0 },
     bookingStatus: {
       type: String,
-      enum: ['Confirmed', 'In Transit', 'Completed', 'Cancelled'],
-      default: 'Confirmed',
+      enum: ['Pending Confirmation', 'Confirmed', 'In Transit', 'Completed', 'Cancelled'],
+      default: 'Pending Confirmation',
       index: true,
     },
     paymentStatus: {
@@ -46,6 +46,8 @@ const transportBookingSchema = new mongoose.Schema(
     paymentMode: { type: String, default: '' },
     paymentReference: { type: String, default: '' },
     paymentNotes: { type: String, default: '' },
+    vehicleNumber: { type: String, default: '', trim: true },
+    driverDetails: { type: String, default: '', trim: true },
     adminContactAllowed: { type: Boolean, default: false },
   },
   { timestamps: true }

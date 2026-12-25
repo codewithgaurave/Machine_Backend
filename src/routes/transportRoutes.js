@@ -1,4 +1,4 @@
-import { publicListing, appOnly, protect } from '../middlewares/authMiddleware.js'
+import { publicListing, appOnly, ownerOnly, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
   getLoadItems,
@@ -20,6 +20,7 @@ import {
   adminMatchLoadAndVehicle,
   adminUpdateQuotation,
   adminUpdateBooking,
+  ownerUpdateTransportBookingStatus,
 } from '../controllers/transportController.js'
 
 const router = express.Router()
@@ -40,6 +41,7 @@ router.post('/vehicles/availability', appOnly, postVehicleAvailability)
 router.get('/vehicles/my', appOnly, getMyVehicleAvailabilities)
 router.post('/quotations', appOnly, sendTransportQuotation)
 router.get('/records/my', appOnly, getOwnerTransportRecords)
+router.patch('/bookings/:id/status', ownerOnly, ownerUpdateTransportBookingStatus)
 
 // Admin Panel Transport Division Routes (JWT Protected)
 router.use('/admin', protect)

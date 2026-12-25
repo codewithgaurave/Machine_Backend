@@ -42,8 +42,8 @@ const materialOrderSchema = new mongoose.Schema(
     paymentNotes: { type: String, default: '', trim: true },
     orderStatus: {
       type: String,
-      enum: ['Confirmed', 'Preparing', 'Dispatched', 'Delivered', 'Cancelled'],
-      default: 'Confirmed',
+      enum: ['Pending Confirmation', 'Confirmed', 'Preparing', 'Dispatched', 'Delivered', 'Cancelled'],
+      default: 'Pending Confirmation',
       index: true,
     },
     transportStatus: {

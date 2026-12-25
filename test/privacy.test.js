@@ -254,3 +254,42 @@ test('pending sync isolates the active role and excludes read and announced item
  assert.deepEqual(change,{$addToSet:{readBy:phone}})
  assert.equal(criteria.status,'Delivered')
 })
+
+test('matchedOnly isolates open transport loads and material requirements per owner',async t=>{
+ const {Listing}=await import('../src/models/Listing.js')
+ const {TransportVehicleAvailability}=await import('../src/models/TransportVehicleAvailability.js')
+ const {TransportQuotation}=await import('../src/models/TransportQuotation.js')
+ const {MaterialSupplierListing}=await import('../src/models/MaterialSupplierListing.js')
+ const {MaterialQuotation}=await import('../src/models/MaterialQuotation.js')
+ const {getOpenLoadsForOwner}=await import('../src/controllers/transportController.js')
+ const {findCustomerRequirementsForSupplier}=await import('../src/controllers/materialController.js')
+
+ const chain=rows=>({sort(){return this},select(){return this},lean:async()=>rows})
+ t.mock.method(TransportLoad,'find',()=>chain([
+   {_id:'1',customerPhone:other,vehicleType:'Low Bed Trailer',pickupLocation:'Lucknow, UP',dropLocation:'Kanpur, UP'},
+   {_id:'2',customerPhone:other,vehicleType:'Hyva / Dumper',pickupLocation:'Jaipur, RJ',dropLocation:'Ajmer, RJ'},
+ ]))
+ t.mock.method(TransportVehicleAvailability,'find',()=>chain([]))
+ t.mock.method(TransportQuotation,'find',()=>chain([]))
+ t.mock.method(Listing,'find',filter=>{
+   if(filter.type==='Transport') return chain([{category:'Low Bed Trailer',location:{city:'Lucknow'},specifications:{vehicleType:'Low Bed Trailer'}}])
+   if(filter.type==='MaterialSupply') return chain([{category:'Cement',location:{city:'Lucknow'},specifications:{materialCategory:'Cement'}}])
+   return chain([])
+ })
+ const tRes=response()
+ await getOpenLoadsForOwner({mobile:phone,query:{matchedOnly:'true'},user:{phone}},tRes)
+ assert.equal(tRes.code,200)
+ assert.deepEqual(tRes.data.data.loads.map(l=>l._id),['1'])
+
+ t.mock.method(mongoose.model('Category'),'distinct',async()=>['Cement','Sand'])
+ t.mock.method(MaterialRequirement,'find',()=>chain([
+   {_id:'a',customerPhone:other,materialCategory:'Cement',deliveryLocation:'Lucknow, UP',city:'Lucknow'},
+   {_id:'b',customerPhone:other,materialCategory:'Sand',deliveryLocation:'Patna, BR',city:'Patna'},
+ ]))
+ t.mock.method(MaterialSupplierListing,'find',()=>chain([]))
+ t.mock.method(MaterialQuotation,'find',()=>chain([]))
+ const mRes=response()
+ await findCustomerRequirementsForSupplier({mobile:phone,query:{matchedOnly:'true'},user:{phone}},mRes)
+ assert.equal(mRes.code,200)
+ assert.deepEqual(mRes.data.data.requirements.map(r=>r._id),['a'])
+})

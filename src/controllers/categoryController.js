@@ -1,5 +1,6 @@
 import { Category } from '../models/Category.js'
 import { Listing } from '../models/Listing.js'
+import { ensureDefaultMaterialGradesSeeded } from './materialController.js'
 import { successResponse, errorResponse } from '../utils/apiResponse.js'
 
 // Shared exact category matcher (handles direct category, Transport vehicleType, and Material materialCategory)
@@ -175,6 +176,10 @@ export const createCategory = async (req, res) => {
       status: status || 'Active',
     })
 
+    if (category.categoryType === 'material') {
+      await ensureDefaultMaterialGradesSeeded()
+    }
+
     return successResponse(res, 'Category created successfully', category, 201)
   } catch (error) {
     if (error.code === 11000) {
@@ -227,6 +232,11 @@ export const updateCategory = async (req, res) => {
       new: true,
       runValidators: true,
     })
+
+    if (updated?.categoryType === 'material' && updateData.name) {
+      const { MaterialBrand } = await import('../models/MaterialBrand.js')
+      await MaterialBrand.updateMany({ categoryId: updated._id }, { $set: { category: updated.name } }).catch(() => {})
+    }
 
     return successResponse(res, 'Category updated successfully', updated)
   } catch (error) {

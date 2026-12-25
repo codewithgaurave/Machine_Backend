@@ -1,3 +1,4 @@
+import mongoose from 'mongoose'
 import { Category } from '../models/Category.js'
 import {MaterialBrand} from '../models/MaterialBrand.js'
 import { mobile, isOwnListing } from '../middlewares/authMiddleware.js'
@@ -203,7 +204,75 @@ async function formCategory(name, phone) {
   if (typeof name !== 'string') return null
   const allowed = [{status:'Active'}]
   if (phone) allowed.push({status:'Inactive',submittedByOwner:true,requestedByOwner:phone})
-  return Category.findOne({name, categoryType:'material', $or:allowed}).select('name status').lean()
+  return Category.findOne({name, categoryType:'material', $or:allowed}).select('name status gradesSeeded').lean()
+}
+
+function resolveDefaultSpecKey(categoryName = '') {
+  if (Object.hasOwn(MATERIAL_CATALOG_SPECS, categoryName)) return categoryName
+  const n = String(categoryName).toLowerCase()
+  if (n.includes('rmc') || n.includes('concrete')) return 'RMC Concrete'
+  if (n.includes('cement')) return 'Cement'
+  if (n.includes('sand') || n.includes('balu') || n.includes('morang') || n.includes('mourang')) return 'Sand'
+  if (n.includes('gitti') || n.includes('aggregate') || n.includes('stone')) return 'Gitti'
+  if (n.includes('steel') || n.includes('tmt') || n.includes('iron')) return 'Steel/TMT'
+  if (n.includes('aac') || n.includes('block')) return 'AAC Blocks'
+  if (n.includes('brick')) return 'Bricks'
+  if (n.includes('soil') || n.includes('mitti')) return 'Soil'
+  return 'Other Materials'
+}
+
+export async function ensureDefaultMaterialGradesSeeded() {
+  if (mongoose.connection?.readyState !== 1) return
+  try {
+    const unseeded = await Category.find({
+      categoryType: 'material',
+      $or: [
+        { gradesSeeded: { $ne: true } },
+        { gradesSeededVersion: { $ne: 3 } },
+      ],
+    }).select('_id name gradesSeeded gradesSeededVersion').lean()
+    if (!unseeded.length) return
+
+    const ops = []
+    for (const cat of unseeded) {
+      const hasApprovedGrades = await MaterialBrand.exists({ categoryId: cat._id, field: 'grade', status: 'Approved' })
+      if (!hasApprovedGrades) {
+        const specKey = resolveDefaultSpecKey(cat.name)
+        const defaults = MATERIAL_CATALOG_SPECS[specKey]?.grades || []
+        for (const gradeName of defaults) {
+          const clean = normalizeOption(gradeName)
+          if (!clean) continue
+          const key = `${String(cat._id)}:grade:${clean.toLowerCase()}`
+          ops.push({
+            updateOne: {
+              filter: { key },
+              update: {
+                $setOnInsert: {
+                  name: clean,
+                  categoryId: cat._id,
+                  category: cat.name,
+                  field: 'grade',
+                  key,
+                  requestedBy: 'admin',
+                  status: 'Approved',
+                },
+              },
+              upsert: true,
+            },
+          })
+        }
+      }
+    }
+    if (ops.length) {
+      await MaterialBrand.bulkWrite(ops, { ordered: false }).catch(() => {})
+    }
+    await Category.updateMany(
+      { _id: { $in: unseeded.map((c) => c._id) } },
+      { $set: { gradesSeeded: true, gradesSeededVersion: 3 } }
+    )
+  } catch (err) {
+    console.error('[Material Grades Seed] Error:', err.message)
+  }
 }
 
 export async function checkMaterialCategory(req,res,next) {
@@ -219,10 +288,11 @@ export async function checkMaterialCategory(req,res,next) {
 
 export const getMaterialCatalog = async (req, res, next) => {
   try {
+    await ensureDefaultMaterialGradesSeeded()
     const includeImages = req.query?.images !== 'false'
     const rawItems = await Category.find(published)
       .sort({name:1})
-      .select(includeImages ? 'name image' : 'name')
+      .select(includeImages ? 'name image gradesSeeded' : 'name gradesSeeded')
       .lean()
     const items = includeImages ? rawItems : rawItems.map(item => ({...item, image: ''}))
     const approved = await MaterialBrand.find({status:'Approved'}).sort({name:1}).select('name categoryId field').lean()
@@ -537,7 +607,7 @@ export const confirmMaterialOrder = async (req, res) => {
       requiredTime: requirement.requiredTime,
       deliveryMode: requirement.deliveryMode,
       agreedAmount: quotation.totalPrice,
-      orderStatus: 'Confirmed',
+      orderStatus: 'Pending Confirmation',
       paymentStatus: 'Pending',
       transportStatus: needsTransport ? 'Pending Assignment' : 'Not Needed',
       transitMixerAssigned: false,
@@ -549,10 +619,10 @@ export const confirmMaterialOrder = async (req, res) => {
       sendMaterialPush({
         phones: [quotation.supplierPhone],
         role: 'owner',
-        title: `✅ Material Order Confirmed (${order.orderCode})`,
-        body: `Customer confirmed ₹${quotation.totalPrice} order for ${requirement.materialCategory} (${order.quantity} ${order.unit}) at ${requirement.deliveryLocation}.`,
+        title: `📩 New Order Request (${order.orderCode})`,
+        body: `Customer requested ₹${quotation.totalPrice} order for ${requirement.materialCategory} (${order.quantity} ${order.unit}) at ${requirement.deliveryLocation}. Tap My Orders to confirm.`,
         data: {
-          type: 'material_order_confirmed',
+          type: 'material_order_requested',
           orderId: order._id.toString(),
           targetScreen: 'owner_material_orders',
         },
@@ -560,10 +630,10 @@ export const confirmMaterialOrder = async (req, res) => {
       sendMaterialPush({
         phones: [requirement.customerPhone],
         role: 'customer',
-        title: `🎉 Order Confirmed (${order.orderCode})`,
-        body: `Your ${requirement.materialCategory} order (₹${quotation.totalPrice}) is confirmed via Machine Wallah Admin.`,
+        title: `⏳ Order Request Sent (${order.orderCode})`,
+        body: `Your ${requirement.materialCategory} order request (₹${quotation.totalPrice}) was sent. Waiting for supplier confirmation.`,
         data: {
-          type: 'material_order_confirmed',
+          type: 'material_order_requested',
           orderId: order._id.toString(),
           targetScreen: 'customer_material_orders',
         },
@@ -576,7 +646,7 @@ export const confirmMaterialOrder = async (req, res) => {
       phoneHidden: !order.adminContactAllowed,
     }
 
-    return successResponse(res, 'Material order confirmed successfully', { order: sanitizedOrder }, 201)
+    return successResponse(res, 'Order request sent. Waiting for supplier confirmation.', { order: sanitizedOrder }, 201)
   } catch (error) {
     return errorResponse(res, error.message, 500)
   }
@@ -833,8 +903,8 @@ export const updateSupplierStockAndRate = async (req, res) => {
 // 12. Supplier: Find Customer Material Requirements (Location & Category Matched, Phone Masked)
 export const findCustomerRequirementsForSupplier = async (req, res) => {
   try {
-    const cleanPhone = normalizePhone(req.query.ownerPhone || req.user?.phone || '')
-    const { category, location } = req.query
+    const cleanPhone = normalizePhone(req.mobile || req.query.ownerPhone || req.user?.phone || '')
+    const { category, location, matchedOnly } = req.query
 
     const filter = { customerPhone: { $ne:req.mobile }, status: { $in: ['Open', 'Matched', 'Quoted'] } }
     filter.materialCategory = { $in: await availableNames(category) }
@@ -842,15 +912,26 @@ export const findCustomerRequirementsForSupplier = async (req, res) => {
     const requirements = await MaterialRequirement.find(filter).sort({ createdAt: -1 }).lean()
 
     let supplierListings = []
+    let ownerMaterialListings = []
     let sentQuotes = []
-    if (cleanPhone) {
-      ;[supplierListings, sentQuotes] = await Promise.all([
+    const last10 = cleanPhone.replace(/\D/g, '').slice(-10)
+    const phoneRegex = last10 ? new RegExp(last10 + '$', 'i') : null
+    if (cleanPhone && phoneRegex) {
+      ;[supplierListings, ownerMaterialListings, sentQuotes] = await Promise.all([
         MaterialSupplierListing.find({
-          ownerPhone: { $regex: new RegExp(cleanPhone, 'i') },
+          ownerPhone: { $regex: phoneRegex },
           status: 'Active',
         }).lean(),
+        Listing.find({
+          type: 'MaterialSupply',
+          status: 'Active',
+          approvalStatus: 'Approved',
+          $or: [{ ownerPhone: phoneRegex }, { contactPhone: phoneRegex }],
+        })
+          .select('category specifications location')
+          .lean(),
         MaterialQuotation.find({
-          supplierPhone: { $regex: new RegExp(cleanPhone, 'i') },
+          supplierPhone: { $regex: phoneRegex },
         }).lean(),
       ])
     }
@@ -858,7 +939,7 @@ export const findCustomerRequirementsForSupplier = async (req, res) => {
     const quotedReqIds = new Set(sentQuotes.map((q) => q.requirementId.toString()))
     const locLower = (location || '').trim().toLowerCase()
 
-    const list = requirements
+    const mapped = requirements
       .filter((r) => {
         if (mobile(r.customerPhone) === req.mobile) return false
         if (!locLower) return true
@@ -868,9 +949,24 @@ export const findCustomerRequirementsForSupplier = async (req, res) => {
         )
       })
       .map((r) => {
-        const isMatched = supplierListings.some(
+        const matchedBySupplier = supplierListings.some(
           (s) => s.materialCategory === r.materialCategory && isSupplierLocationMatched(s, r)
         )
+        const matchedByListing = ownerMaterialListings.some((lst) => {
+          const cat = (lst.specifications?.materialCategory || lst.category || '').toString().trim().toLowerCase()
+          const catMatches = cat === (r.materialCategory || '').toString().trim().toLowerCase()
+          if (!catMatches) return false
+          return isSupplierLocationMatched(
+            {
+              city: lst.location?.city || '',
+              plantLocation: lst.location?.address || lst.specifications?.supplyArea || '',
+              latitude: lst.location?.latitude,
+              longitude: lst.location?.longitude,
+            },
+            r
+          )
+        })
+        const isMatched = matchedBySupplier || matchedByListing
         return {
           ...r,
           customerPhone: r.adminContactAllowed ? r.customerPhone : 'Contact via Admin',
@@ -880,6 +976,8 @@ export const findCustomerRequirementsForSupplier = async (req, res) => {
           alreadyQuoted: quotedReqIds.has(r._id.toString()),
         }
       })
+
+    const list = matchedOnly === 'true' ? mapped.filter((r) => r.isMatchedForSupplier) : mapped
 
     return successResponse(res, 'Customer material requirements fetched', { requirements: list })
   } catch (error) {
@@ -1037,6 +1135,7 @@ export const getSupplierMaterialRecords = async (req, res) => {
 // 15. Admin: Full Material Division Overview (All 7 Admin Modules + Unmasked Contacts)
 export const getAdminMaterialOverview = async (req, res) => {
   try {
+    await ensureDefaultMaterialGradesSeeded()
     const [suppliers, legacyMaterialListings, requirements, quotations, orders] = await Promise.all([
       MaterialSupplierListing.find().sort({ createdAt: -1 }).lean(),
       Listing.find({ type: 'MaterialSupply' }).sort({ createdAt: -1 }).lean(),
@@ -1303,10 +1402,12 @@ const specKeys = {grade:'grades',unit:'units',brand:'brands',size:'sizes'}
 const normalizeOption = value => typeof value === 'string' ? value.normalize('NFC').trim().replace(/\s+/g,' ') : ''
 
 function materialSpecs(category, approved) {
-  const base = category.status !== 'Inactive' && Object.hasOwn(MATERIAL_CATALOG_SPECS,category.name)
-    ? MATERIAL_CATALOG_SPECS[category.name] : MATERIAL_CATALOG_SPECS['Other Materials']
+  const specKey = category.status !== 'Inactive' ? resolveDefaultSpecKey(category.name) : 'Other Materials'
+  const base = MATERIAL_CATALOG_SPECS[specKey] || MATERIAL_CATALOG_SPECS['Other Materials']
   const result = {...base}
-  for (const key of Object.values(specKeys)) result[key] = [...base[key]]
+  for (const key of Object.values(specKeys)) {
+    result[key] = (key === 'grades' && category.gradesSeeded) ? [] : [...base[key]]
+  }
   for (const option of approved) {
     // Requests predating category-scoped options are RMC brands.
     if (option.categoryId ? String(option.categoryId) !== String(category._id) : category.name !== 'RMC Concrete') continue
@@ -1336,8 +1437,218 @@ export async function requestBrand(req,res) {
     await MaterialBrand.create({name,key,category,categoryId:item._id,field,requestedBy:req.mobile})
     return successResponse(res,'Option submitted for admin approval.',{},201)
   } catch(e) {
-    if(e.code===11000) return errorResponse(res,'This option has already been submitted.',409)
+    if(e.code===11000) {
+      if (mongoose.connection?.readyState === 1) {
+        const dupCat = await formCategory(category, req.user?.role === 'Owner' ? req.mobile : null).catch(() => null)
+        if (dupCat) {
+          const dupKey = `${String(dupCat._id)}:${field}:${name.toLowerCase()}`
+          const dup = await MaterialBrand.findOne({ key: dupKey }).lean().catch(() => null)
+          if (dup?.status === 'Pending' && dup.requestedBy === req.mobile) {
+            return successResponse(res, 'Option already pending admin approval; selected for this listing.', {}, 201)
+          }
+          if (dup?.status === 'Rejected') {
+            return errorResponse(res, 'This option was rejected by admin.', 409)
+          }
+        }
+      }
+      return errorResponse(res,'This option has already been submitted.',409)
+    }
     return errorResponse(res,'Could not save this option. Please try again.',500)
+  }
+}
+
+export async function getAdminMaterialOptions(req, res) {
+  try {
+    await ensureDefaultMaterialGradesSeeded()
+    const { field = 'all', categoryId = 'All', status = 'All', search = '' } = req.query
+    const query = {}
+    if (field && field !== 'all' && Object.hasOwn(specKeys, field)) {
+      query.field = field
+    }
+    if (categoryId && categoryId !== 'All' && /^[a-f0-9]{24}$/i.test(categoryId)) {
+      query.categoryId = categoryId
+    }
+    if (status && status !== 'All' && ['Pending', 'Approved', 'Rejected'].includes(status)) {
+      query.status = status
+    }
+    if (search && search.trim()) {
+      const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      query.$or = [{ name: regex }, { category: regex }, { requestedBy: regex }]
+    }
+
+    const [options, categories, allFieldCounts] = await Promise.all([
+      MaterialBrand.find(query).sort({ createdAt: -1 }).lean(),
+      Category.find({ categoryType: 'material' }).sort({ name: 1 }).select('_id name status').lean(),
+      MaterialBrand.find(field && field !== 'all' && Object.hasOwn(specKeys, field) ? { field } : {})
+        .select('status')
+        .lean(),
+    ])
+
+    const catNameById = new Map(categories.map((c) => [String(c._id), c.name]))
+    const normalizedOptions = options.map((opt) => ({
+      ...opt,
+      field: opt.field || 'brand',
+      category: (opt.categoryId && catNameById.get(String(opt.categoryId))) || opt.category || 'RMC Concrete',
+    }))
+
+    const stats = {
+      total: allFieldCounts.length,
+      approved: allFieldCounts.filter((o) => o.status === 'Approved').length,
+      pending: allFieldCounts.filter((o) => o.status === 'Pending').length,
+      rejected: allFieldCounts.filter((o) => o.status === 'Rejected').length,
+    }
+
+    return successResponse(res, 'Material options fetched', {
+      options: normalizedOptions,
+      categories,
+      stats,
+    })
+  } catch (err) {
+    return errorResponse(res, err.message, 500)
+  }
+}
+
+export async function adminCreateMaterialOption(req, res) {
+  try {
+    await ensureDefaultMaterialGradesSeeded()
+    const field = Object.hasOwn(specKeys, req.body?.field) ? req.body.field : 'grade'
+    const name = normalizeOption(req.body?.name)
+    const status = ['Approved', 'Pending', 'Rejected'].includes(req.body?.status) ? req.body.status : 'Approved'
+    const { categoryId, category } = req.body || {}
+
+    if (!name || name.length > 60 || !/[\p{L}\p{N}]/u.test(name) || /[<>]/.test(name) || /^(other|all)$/i.test(name)) {
+      return errorResponse(res, 'Enter a valid option name (up to 60 characters).', 400)
+    }
+
+    let catDoc = null
+    if (categoryId && /^[a-f0-9]{24}$/i.test(String(categoryId))) {
+      catDoc = await Category.findOne({ _id: categoryId, categoryType: 'material' }).select('_id name').lean()
+    } else if (typeof category === 'string' && category.trim()) {
+      catDoc = await Category.findOne({ name: category.trim(), categoryType: 'material' }).select('_id name').lean()
+    }
+    if (!catDoc) {
+      return errorResponse(res, 'Select a valid material category.', 400)
+    }
+
+    const key = `${String(catDoc._id)}:${field}:${name.toLowerCase()}`
+    if (await MaterialBrand.exists({ key })) {
+      return errorResponse(res, `This ${field} already exists for "${catDoc.name}".`, 409)
+    }
+
+    const created = await MaterialBrand.create({
+      name,
+      categoryId: catDoc._id,
+      category: catDoc.name,
+      field,
+      key,
+      requestedBy: 'admin',
+      status,
+      reviewedBy: req.user?.id,
+    })
+
+    return successResponse(res, 'Material option created successfully', { option: created }, 201)
+  } catch (err) {
+    if (err.code === 11000) {
+      return errorResponse(res, 'This option already exists for this material category.', 409)
+    }
+    return errorResponse(res, err.message, 500)
+  }
+}
+
+export async function adminUpdateMaterialOption(req, res) {
+  try {
+    const { id } = req.params
+    if (!/^[a-f0-9]{24}$/i.test(id)) {
+      return errorResponse(res, 'Invalid option ID.', 400)
+    }
+    const existing = await MaterialBrand.findById(id)
+    if (!existing) {
+      return errorResponse(res, 'Material option not found.', 404)
+    }
+
+    const nextField = req.body?.field && Object.hasOwn(specKeys, req.body.field)
+      ? req.body.field
+      : (existing.field || 'brand')
+    const nextName = req.body?.name !== undefined ? normalizeOption(req.body.name) : existing.name
+    if (!nextName || nextName.length > 60 || !/[\p{L}\p{N}]/u.test(nextName) || /[<>]/.test(nextName) || /^(other|all)$/i.test(nextName)) {
+      return errorResponse(res, 'Enter a valid option name (up to 60 characters).', 400)
+    }
+
+    let catDoc = null
+    const targetCatId = req.body?.categoryId || existing.categoryId
+    if (targetCatId && /^[a-f0-9]{24}$/i.test(String(targetCatId))) {
+      catDoc = await Category.findOne({ _id: targetCatId, categoryType: 'material' }).select('_id name').lean()
+    } else if (req.body?.category || existing.category) {
+      catDoc = await Category.findOne({ name: (req.body?.category || existing.category).trim(), categoryType: 'material' }).select('_id name').lean()
+    }
+    if (!catDoc) {
+      return errorResponse(res, 'Select a valid material category.', 400)
+    }
+
+    const nextStatus = req.body?.status !== undefined
+      ? (['Approved', 'Pending', 'Rejected'].includes(req.body.status) ? req.body.status : null)
+      : existing.status
+    if (!nextStatus) {
+      return errorResponse(res, 'Invalid status value.', 400)
+    }
+
+    const nextKey = `${String(catDoc._id)}:${nextField}:${nextName.toLowerCase()}`
+    if (nextKey !== existing.key && await MaterialBrand.exists({ key: nextKey, _id: { $ne: existing._id } })) {
+      return errorResponse(res, `This ${nextField} already exists for "${catDoc.name}".`, 409)
+    }
+
+    existing.name = nextName
+    existing.field = nextField
+    existing.categoryId = catDoc._id
+    existing.category = catDoc.name
+    existing.key = nextKey
+    existing.status = nextStatus
+    existing.reviewedBy = req.user?.id
+    await existing.save()
+
+    return successResponse(res, 'Material option updated successfully', { option: existing })
+  } catch (err) {
+    if (err.code === 11000) {
+      return errorResponse(res, 'This option already exists for this material category.', 409)
+    }
+    return errorResponse(res, err.message, 500)
+  }
+}
+
+export async function adminToggleMaterialOptionStatus(req, res) {
+  try {
+    const { id } = req.params
+    const { status } = req.body || {}
+    if (!/^[a-f0-9]{24}$/i.test(id) || !['Approved', 'Pending', 'Rejected'].includes(status)) {
+      return errorResponse(res, 'Invalid option status request.', 400)
+    }
+    const updated = await MaterialBrand.findByIdAndUpdate(
+      id,
+      { status, reviewedBy: req.user?.id },
+      { new: true }
+    )
+    if (!updated) {
+      return errorResponse(res, 'Material option not found.', 404)
+    }
+    return successResponse(res, `Material option marked as ${status}`, { option: updated })
+  } catch (err) {
+    return errorResponse(res, err.message, 500)
+  }
+}
+
+export async function adminDeleteMaterialOption(req, res) {
+  try {
+    const { id } = req.params
+    if (!/^[a-f0-9]{24}$/i.test(id)) {
+      return errorResponse(res, 'Invalid option ID.', 400)
+    }
+    const deleted = await MaterialBrand.findByIdAndDelete(id)
+    if (!deleted) {
+      return errorResponse(res, 'Material option not found.', 404)
+    }
+    return successResponse(res, 'Material option deleted successfully')
+  } catch (err) {
+    return errorResponse(res, err.message, 500)
   }
 }
 export async function reviewBrand(req,res){
@@ -1359,10 +1670,138 @@ export async function checkBrand(req,res,next){
     ]}).select('name categoryId field').lean()
     const specs = materialSpecs(category,choices)
     for (const [field,key] of Object.entries(specKeys)) {
-      const value = req.body[field]
-      if (value != null && value !== '' && !specs[key].includes(value))
+      const rawValue = req.body[field]
+      const value = typeof rawValue === 'string' ? normalizeOption(rawValue) : rawValue
+      if (value != null && value !== '' && !specs[key].some(v => normalizeOption(v).toLowerCase() === String(value).toLowerCase()))
         return errorResponse(res,'Please select an approved '+field+' for this material.',400)
     }
     return next()
   } catch (err) {return next(err)}
+}
+
+// 21. Supplier / Owner: Dispatch Material & Mark Delivered Directly
+export async function supplierUpdateMaterialOrderStatus(req, res) {
+  try {
+    const { id } = req.params
+    if (!/^[a-f0-9]{24}$/i.test(id)) {
+      return errorResponse(res, 'Invalid order ID.', 400)
+    }
+
+    const { orderStatus, assignedVehicle, driverDetails, transitMixerAssigned, pumpAssigned } = req.body || {}
+    const allowedTargets = ['Confirmed', 'Preparing', 'Dispatched', 'Delivered', 'Cancelled']
+    if (!allowedTargets.includes(orderStatus)) {
+      return errorResponse(res, 'Invalid supplier order status update.', 400)
+    }
+
+    const order = await MaterialOrder.findById(id)
+    if (!order) {
+      return errorResponse(res, 'Material order not found.', 404)
+    }
+
+    if (mobile(order.supplierPhone) !== req.mobile) {
+      return errorResponse(res, 'You can only update your own material orders.', 403)
+    }
+
+    if (['Delivered', 'Cancelled'].includes(order.orderStatus)) {
+      return errorResponse(res, `Order is already ${order.orderStatus} and cannot be changed.`, 409)
+    }
+
+    if (order.orderStatus === 'Pending Confirmation') {
+      if (!['Confirmed', 'Cancelled'].includes(orderStatus)) {
+        return errorResponse(res, 'Please confirm the order request first before dispatching.', 409)
+      }
+    } else if (orderStatus === 'Confirmed' || orderStatus === 'Cancelled') {
+      return errorResponse(res, `Order is already ${order.orderStatus}.`, 409)
+    }
+
+    if (orderStatus === 'Preparing' && order.orderStatus !== 'Confirmed') {
+      return errorResponse(res, `Cannot move order from ${order.orderStatus} to Preparing.`, 409)
+    }
+
+    if (orderStatus === 'Dispatched' && !['Confirmed', 'Preparing'].includes(order.orderStatus)) {
+      return errorResponse(res, `Order is already ${order.orderStatus}.`, 409)
+    }
+
+    order.orderStatus = orderStatus
+    if (typeof assignedVehicle === 'string' && assignedVehicle.trim()) {
+      order.assignedVehicle = assignedVehicle.trim().slice(0, 80)
+    }
+    if (typeof driverDetails === 'string' && driverDetails.trim()) {
+      order.driverDetails = driverDetails.trim().slice(0, 120)
+    }
+    if (typeof transitMixerAssigned === 'boolean') {
+      order.transitMixerAssigned = transitMixerAssigned
+    }
+    if (typeof pumpAssigned === 'boolean') {
+      order.pumpAssigned = pumpAssigned
+    }
+
+    if (orderStatus === 'Dispatched' && order.transportStatus !== 'Not Needed') {
+      order.transportStatus = 'In Transit'
+    } else if (orderStatus === 'Delivered' && order.transportStatus !== 'Not Needed') {
+      order.transportStatus = 'Delivered'
+    }
+
+    await order.save()
+
+    if (orderStatus === 'Cancelled') {
+      if (order.quotationId) {
+        await MaterialQuotation.findByIdAndUpdate(order.quotationId, { status: 'Rejected' })
+      }
+      if (order.requirementId) {
+        const hasOtherQuotes = await MaterialQuotation.exists({
+          requirementId: order.requirementId,
+          _id: { $ne: order.quotationId },
+        })
+        await MaterialRequirement.findByIdAndUpdate(order.requirementId, {
+          status: hasOtherQuotes ? 'Quoted' : 'Open',
+        })
+      }
+    } else if (order.requirementId && (orderStatus === 'Dispatched' || orderStatus === 'Delivered')) {
+      await MaterialRequirement.findByIdAndUpdate(order.requirementId, { status: orderStatus })
+    }
+
+    if (['Confirmed', 'Dispatched', 'Delivered', 'Cancelled'].includes(orderStatus)) {
+      const notifCopy = {
+        Confirmed: {
+          title: `✅ Material Order Confirmed (${order.orderCode})`,
+          body: `${order.supplierName} confirmed your ${order.materialCategory} order (₹${order.agreedAmount}). Dispatch details will follow.`,
+        },
+        Dispatched: {
+          title: `🚛 Material Dispatched (${order.orderCode})`,
+          body: `${order.supplierName} dispatched ${order.materialCategory}${order.assignedVehicle ? ` via ${order.assignedVehicle}` : ''}.`,
+        },
+        Delivered: {
+          title: `✅ Material Delivered (${order.orderCode})`,
+          body: `${order.supplierName} marked your ${order.materialCategory} order as Delivered.`,
+        },
+        Cancelled: {
+          title: `❌ Order Request Declined (${order.orderCode})`,
+          body: `${order.supplierName} declined your ${order.materialCategory} order request. Your requirement is open for other quotes.`,
+        },
+      }[orderStatus]
+
+      await sendMaterialPush({
+        phones: [order.customerPhone],
+        role: 'customer',
+        title: notifCopy.title,
+        body: notifCopy.body,
+        data: {
+          type: 'material_order_updated',
+          orderId: order._id.toString(),
+          targetScreen: 'customer_material_orders',
+        },
+      })
+    }
+
+    const sanitizedOrder = {
+      ...(typeof order.toObject === 'function' ? order.toObject() : order),
+      customerPhone: order.adminContactAllowed ? order.customerPhone : 'Contact via Admin',
+      contactViaAdmin: !order.adminContactAllowed,
+    }
+
+    return successResponse(res, `Order marked as ${orderStatus}`, { order: sanitizedOrder })
+  } catch (error) {
+    return errorResponse(res, error.message, 500)
+  }
 }

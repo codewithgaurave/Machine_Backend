@@ -1,4 +1,4 @@
-import { checkMaterialCategory } from '../controllers/materialController.js'
+import { checkMaterialCategory, checkBrand } from '../controllers/materialController.js'
 import { appOnly, signedIn, publicListing, protect } from '../middlewares/authMiddleware.js'
 import express from 'express'
 import {
@@ -31,7 +31,7 @@ router.get('/my-listings', appOnly, getMyListings)
 router.post('/rent', appOnly, createRentListing)
 router.post('/sell', appOnly, createSellListing)
 router.post('/transport', appOnly, createTransportListing)
-router.post('/material', appOnly, checkMaterialCategory, createMaterialListing)
+router.post('/material', appOnly, checkMaterialCategory, checkBrand, createMaterialListing)
 
 // Admin Protected Static Routes (MUST come before /:id wildcard routes)
 router.get('/promoted', protect, getPromotedListings)

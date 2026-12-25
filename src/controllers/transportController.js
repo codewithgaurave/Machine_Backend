@@ -63,7 +63,7 @@ const ensureBookingForAcceptedQuotation = async (quotation, loadDoc = null) => {
     tripType: load.tripType || 'One Way',
     transportDate: load.transportDate || '',
     agreedAmount: Number(quotation.quotedPrice) || 0,
-    bookingStatus: load.status === 'Completed' ? 'Completed' : 'Confirmed',
+    bookingStatus: load.status === 'Completed' ? 'Completed' : 'Pending Confirmation',
     paymentStatus: 'Pending',
     adminContactAllowed: load.adminContactAllowed || false,
   })
@@ -682,7 +682,7 @@ export const confirmTransportBooking = async (req, res) => {
       tripType: load.tripType,
       transportDate: load.transportDate,
       agreedAmount: quotation.quotedPrice,
-      bookingStatus: 'Confirmed',
+      bookingStatus: 'Pending Confirmation',
       paymentStatus: 'Pending',
       adminContactAllowed: load.adminContactAllowed || false,
     })
@@ -690,10 +690,10 @@ export const confirmTransportBooking = async (req, res) => {
     await sendTransportPush({
       phones: [quotation.ownerPhone],
       role: 'owner',
-      title: `✅ Transport Booking Confirmed (${booking.bookingCode})`,
-      body: `Customer accepted your quotation ₹${quotation.quotedPrice} for ${load.machineName} (${load.pickupLocation} → ${load.dropLocation}). Contact via Admin.`,
+      title: `📩 New Booking Request (${booking.bookingCode})`,
+      body: `Customer requested your quotation ₹${quotation.quotedPrice} for ${load.machineName} (${load.pickupLocation} → ${load.dropLocation}). Tap My Bookings to confirm.`,
       data: {
-        type: 'transport_booking_confirmed',
+        type: 'transport_booking_requested',
         bookingId: booking._id.toString(),
         targetScreen: 'transport_bookings',
       },
@@ -702,10 +702,10 @@ export const confirmTransportBooking = async (req, res) => {
     await sendTransportPush({
       phones: [load.customerPhone],
       role: 'customer',
-      title: `🎉 Booking Confirmed (${booking.bookingCode})`,
-      body: `Your transport booking with ${quotation.ownerName} (${quotation.vehicleType}) for ₹${quotation.quotedPrice} is confirmed.`,
+      title: `⏳ Booking Request Sent (${booking.bookingCode})`,
+      body: `Your transport booking request with ${quotation.ownerName} (${quotation.vehicleType}) for ₹${quotation.quotedPrice} was sent. Waiting for transporter confirmation.`,
       data: {
-        type: 'transport_booking_confirmed',
+        type: 'transport_booking_requested',
         bookingId: booking._id.toString(),
         targetScreen: 'transport_bookings',
       },
@@ -717,7 +717,7 @@ export const confirmTransportBooking = async (req, res) => {
       phoneHidden: !booking.adminContactAllowed,
     }
 
-    return successResponse(res, 'Booking confirmed successfully', { booking: sanitizedBooking }, 201)
+    return successResponse(res, 'Booking request sent. Waiting for transporter confirmation.', { booking: sanitizedBooking }, 201)
   } catch (error) {
     return errorResponse(res, error.message, 500)
   }
@@ -758,8 +758,8 @@ export const getMyBookings = async (req, res) => {
 // 7. Owner: Find Loads (Matches against owner's active vehicles/return loads; Customer Phone Masked)
 export const getOpenLoadsForOwner = async (req, res) => {
   try {
-    const cleanOwnerPhone = normalizePhone(req.query.ownerPhone || req.user?.phone || '')
-    const { vehicleType, origin, destination } = req.query
+    const cleanOwnerPhone = normalizePhone(req.mobile || req.query.ownerPhone || req.user?.phone || '')
+    const { vehicleType, origin, destination, matchedOnly } = req.query
 
     const filter = { customerPhone: { $ne:req.mobile }, status: { $in: ['Open', 'Quoted', 'Matched'] } }
     if (vehicleType && vehicleType !== 'All') {
@@ -769,15 +769,25 @@ export const getOpenLoadsForOwner = async (req, res) => {
     const loads = await TransportLoad.find(filter).sort({ createdAt: -1 }).lean()
 
     let ownerAvailabilities = []
+    let ownerTransportListings = []
     let ownerSentQuotes = []
-    if (cleanOwnerPhone) {
-      ;[ownerAvailabilities, ownerSentQuotes] = await Promise.all([
+    const ownerPhoneRegex = phoneRegexFor(cleanOwnerPhone)
+    if (cleanOwnerPhone && ownerPhoneRegex) {
+      ;[ownerAvailabilities, ownerTransportListings, ownerSentQuotes] = await Promise.all([
         TransportVehicleAvailability.find({
-          ownerPhone: { $regex: new RegExp(cleanOwnerPhone, 'i') },
+          ownerPhone: { $regex: ownerPhoneRegex },
           status: 'Active',
         }).lean(),
+        Listing.find({
+          type: 'Transport',
+          status: 'Active',
+          approvalStatus: 'Approved',
+          $or: [{ ownerPhone: ownerPhoneRegex }, { contactPhone: ownerPhoneRegex }],
+        })
+          .select('category specifications location')
+          .lean(),
         TransportQuotation.find({
-          ownerPhone: { $regex: new RegExp(cleanOwnerPhone, 'i') },
+          ownerPhone: { $regex: ownerPhoneRegex },
         }).lean(),
       ])
     }
@@ -787,7 +797,7 @@ export const getOpenLoadsForOwner = async (req, res) => {
     const originLower = (origin || '').trim().toLowerCase()
     const destLower = (destination || '').trim().toLowerCase()
 
-    const filteredLoads = loads
+    const mappedLoads = loads
       .filter((l) => {
         if (mobile(l.customerPhone) === req.mobile) return false
         if (originLower && !(l.pickupLocation || '').toLowerCase().includes(originLower)) return false
@@ -800,7 +810,7 @@ export const getOpenLoadsForOwner = async (req, res) => {
         const pickupKey = extractCityKeyword(l.pickupLocation)
         const dropKey = extractCityKeyword(l.dropLocation)
 
-        const isMatched = ownerAvailabilities.some((av) => {
+        const matchedByAvailability = ownerAvailabilities.some((av) => {
           const typeMatches = av.vehicleType.toLowerCase() === (effVehicle || '').toLowerCase()
           const curLoc = (av.currentLocation || '').toLowerCase()
           const retDest = (av.returnDestination || '').toLowerCase()
@@ -811,6 +821,19 @@ export const getOpenLoadsForOwner = async (req, res) => {
           return typeMatches || routeMatches
         })
 
+        const matchedByListing = ownerTransportListings.some((lst) => {
+          const vType = (lst.specifications?.vehicleType || lst.category || '').toString().toLowerCase()
+          const typeMatches = Boolean(vType && effVehicle && vType === effVehicle.toLowerCase())
+          const lstCity = (lst.location?.city || lst.location?.address || '').toString().toLowerCase()
+          const lstRoutes = (lst.specifications?.routes || '').toString().toLowerCase()
+          const routeMatches =
+            (pickupKey && (lstCity.includes(pickupKey) || lstRoutes.includes(pickupKey))) ||
+            (dropKey && lstRoutes.includes(dropKey))
+          return typeMatches || routeMatches
+        })
+
+        const isMatched = matchedByAvailability || matchedByListing
+
         return {
           ...l,
           customerPhone: l.adminContactAllowed ? l.customerPhone : 'Contact via Admin',
@@ -820,6 +843,9 @@ export const getOpenLoadsForOwner = async (req, res) => {
           alreadyQuoted: quotedLoadIds.has(l._id.toString()),
         }
       })
+
+    const filteredLoads =
+      matchedOnly === 'true' ? mappedLoads.filter((l) => l.isMatchedForOwner) : mappedLoads
 
     return successResponse(res, 'Open transport loads retrieved', { loads: filteredLoads })
   } catch (error) {
@@ -1313,6 +1339,113 @@ export const adminUpdateBooking = async (req, res) => {
     ])
 
     return successResponse(res, 'Booking updated successfully', { booking: updated })
+  } catch (error) {
+    return errorResponse(res, error.message, 500)
+  }
+}
+
+// 18. Owner / Transporter: Dispatch Trip (In Transit) & Mark Delivered / Completed
+export async function ownerUpdateTransportBookingStatus(req, res) {
+  try {
+    const { id } = req.params
+    if (!/^[a-f0-9]{24}$/i.test(id)) {
+      return errorResponse(res, 'Invalid booking ID.', 400)
+    }
+
+    const { bookingStatus, vehicleNumber, driverDetails } = req.body || {}
+    if (!['Confirmed', 'In Transit', 'Completed', 'Cancelled'].includes(bookingStatus)) {
+      return errorResponse(res, 'Invalid transporter booking status update.', 400)
+    }
+
+    const booking = await TransportBooking.findById(id)
+    if (!booking) {
+      return errorResponse(res, 'Booking not found.', 404)
+    }
+
+    if (mobile(booking.ownerPhone) !== req.mobile) {
+      return errorResponse(res, 'You can only update your own transport bookings.', 403)
+    }
+
+    if (['Completed', 'Cancelled'].includes(booking.bookingStatus)) {
+      return errorResponse(res, `Booking is already ${booking.bookingStatus} and cannot be changed.`, 409)
+    }
+
+    if (booking.bookingStatus === 'Pending Confirmation') {
+      if (!['Confirmed', 'Cancelled'].includes(bookingStatus)) {
+        return errorResponse(res, 'Please confirm the booking request first before dispatching.', 409)
+      }
+    } else if (bookingStatus === 'Confirmed' || bookingStatus === 'Cancelled') {
+      return errorResponse(res, `Booking is already ${booking.bookingStatus}.`, 409)
+    }
+
+    if (bookingStatus === 'In Transit' && booking.bookingStatus !== 'Confirmed') {
+      return errorResponse(res, `Booking is already ${booking.bookingStatus}.`, 409)
+    }
+
+    booking.bookingStatus = bookingStatus
+    if (typeof vehicleNumber === 'string' && vehicleNumber.trim()) {
+      booking.vehicleNumber = vehicleNumber.trim().slice(0, 80)
+    }
+    if (typeof driverDetails === 'string' && driverDetails.trim()) {
+      booking.driverDetails = driverDetails.trim().slice(0, 120)
+    }
+    await booking.save()
+
+    if (bookingStatus === 'Cancelled') {
+      if (booking.quotationId) {
+        await TransportQuotation.findByIdAndUpdate(booking.quotationId, { status: 'Rejected' })
+      }
+      if (booking.loadId) {
+        const hasOtherQuotes = await TransportQuotation.exists({
+          loadId: booking.loadId,
+          _id: { $ne: booking.quotationId },
+        })
+        await TransportLoad.findByIdAndUpdate(booking.loadId, {
+          status: hasOtherQuotes ? 'Quoted' : 'Open',
+        })
+      }
+    } else if (booking.loadId && (bookingStatus === 'In Transit' || bookingStatus === 'Completed')) {
+      await TransportLoad.findByIdAndUpdate(booking.loadId, { status: bookingStatus })
+    }
+
+    const notifCopy = {
+      Confirmed: {
+        title: `✅ Transport Booking Confirmed (${booking.bookingCode})`,
+        body: `${booking.ownerName} confirmed your transport booking (${booking.vehicleType}) for ${booking.machineName}.`,
+      },
+      'In Transit': {
+        title: `🚛 Load Dispatched (${booking.bookingCode})`,
+        body: `${booking.ownerName} dispatched ${booking.machineName} (${booking.vehicleType})${booking.vehicleNumber ? ` • ${booking.vehicleNumber}` : ''}.`,
+      },
+      Completed: {
+        title: `✅ Load Delivered (${booking.bookingCode})`,
+        body: `${booking.ownerName} completed delivery of ${booking.machineName} to ${booking.dropLocation}.`,
+      },
+      Cancelled: {
+        title: `❌ Booking Request Declined (${booking.bookingCode})`,
+        body: `${booking.ownerName} declined your booking request for ${booking.machineName}. Your load is open for other quotes.`,
+      },
+    }[bookingStatus]
+
+    await sendTransportPush({
+      phones: [booking.customerPhone],
+      role: 'customer',
+      title: notifCopy.title,
+      body: notifCopy.body,
+      data: {
+        type: 'transport_booking_updated',
+        bookingId: booking._id.toString(),
+        targetScreen: 'transport_bookings',
+      },
+    })
+
+    const sanitizedBooking = {
+      ...(typeof booking.toObject === 'function' ? booking.toObject() : booking),
+      customerPhone: booking.adminContactAllowed ? booking.customerPhone : maskPhone(false),
+      contactViaAdmin: !booking.adminContactAllowed,
+    }
+
+    return successResponse(res, `Booking marked as ${bookingStatus}`, { booking: sanitizedBooking })
   } catch (error) {
     return errorResponse(res, error.message, 500)
   }

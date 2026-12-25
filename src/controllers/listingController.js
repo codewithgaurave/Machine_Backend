@@ -273,7 +273,7 @@ export const getListings = async (req, res) => {
         'title brand model modelYear year location rateOrPrice price specifications.brand specifications.model ownerPhone contactPhone'
       )
     } else if (summary === 'true') {
-      listQuery = listQuery.select({ documents: 0 })
+      listQuery = listQuery.select({ documents: 0, history: 0, reports: 0 })
     }
     const [listings, totalFiltered, totalListings, activeListings, rentListings, saleListings, pendingApprovals, reportedCount, featuredCount] =
       await Promise.all([
@@ -1057,7 +1057,7 @@ export const createMaterialListing = async (req, res) => {
  */
 export const getMyListings = async (req, res) => {
   try {
-    const { phone, type, category, status } = req.query
+    const { phone, type, category, status, fields, summary } = req.query
     const rawPhone = req.user?.phone || phone || ''
     const cleanPhone = rawPhone.replace('+91', '').replace(/\s/g, '').trim()
 
@@ -1090,7 +1090,23 @@ export const getMyListings = async (req, res) => {
       filter.status = status
     }
 
-    const listings = await Listing.find(filter).sort('-createdAt').limit(100).lean()
+    if (fields === 'counts') {
+      const countsRows = await Listing.find(filter)
+        .select('category type status approvalStatus')
+        .sort('-createdAt')
+        .limit(100)
+        .lean()
+      return successResponse(res, 'My listings retrieved successfully', {
+        total: countsRows.length,
+        listings: countsRows,
+      })
+    }
+
+    const query = Listing.find(filter).sort('-createdAt').limit(100)
+    if (summary === 'true') {
+      query.select({ documents: 0 })
+    }
+    const listings = await query.lean()
 
     // Enrich each listing with live enquiriesCount strictly by listingId
     const enrichedListings = await Promise.all(
